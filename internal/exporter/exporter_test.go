@@ -97,7 +97,7 @@ func sampleBindings() []model.PortBinding {
 			TargetRef:    "7",
 			TargetName:   "Singapore",
 			GroupName:    "Singapore",
-			VerifyStatus: "unknown",
+			VerifyStatus: "ok",
 			Enabled:      true,
 		},
 		{
@@ -115,6 +115,18 @@ func sampleBindings() []model.PortBinding {
 			NodeStatus: "alive",
 			Enabled:    false,
 		},
+	}
+}
+
+func TestUnverifiedGatewayIsNotAlive(t *testing.T) {
+	gateway := sampleBindings()[3]
+	gateway.VerifyStatus = "unknown"
+	if IsBindingAlive(gateway) {
+		t.Fatal("an unverified group gateway was counted as alive")
+	}
+	got, err := Render([]model.PortBinding{gateway}, model.ExportRequest{Format: "json", AliveOnly: true}, model.DefaultSettings())
+	if err != nil || got.RowCount != 0 {
+		t.Fatalf("alive-only export included an unverified gateway: %+v, %v", got, err)
 	}
 }
 

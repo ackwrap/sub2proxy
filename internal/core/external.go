@@ -25,7 +25,6 @@ type ExternalEngine struct {
 	cmd         *exec.Cmd
 	cancel      context.CancelFunc
 	done        chan struct{}
-	exitErr     error
 	running     bool
 	configFile  string
 	tempConfig  bool
@@ -177,7 +176,10 @@ func (e *ExternalEngine) startLocked(ctx context.Context, configJSON []byte) err
 	if len(configJSON) == 0 {
 		return errors.New("empty sing-box config")
 	}
-	if ctx != nil && ctx.Err() != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 
@@ -248,46 +250,65 @@ func (e *ExternalEngine) startLocked(ctx context.Context, configJSON []byte) err
 	e.cmd = cmd
 	e.cancel = cancel
 	e.done = done
-	e.exitErr = nil
-	e.running = true
 	e.configFile = configPath
 	e.tempConfig = isTemp
 	e.clashAddr = clashAddr
 	e.clashSecret = clashSecret
 
+	var waitErr error
 	go func() {
 		pipeWG.Wait()
-		waitErr := cmd.Wait()
+		waitErr = cmd.Wait()
+		close(done)
 		e.mu.Lock()
 		if e.cmd == cmd {
 			e.running = false
-			e.exitErr = waitErr
 		}
 		e.mu.Unlock()
-		close(done)
 	}()
 
-	// Brief startup health check so immediate bind/config failures surface synchronously.
-	select {
-	case <-done:
-		e.running = false
-		e.cmd = nil
-		if isTemp {
-			_ = os.Remove(configPath)
-		}
+	exitError := func() error {
 		recentMu.Lock()
 		errOutput := strings.Join(recentLines, "\n")
 		recentMu.Unlock()
 		if errOutput != "" {
-			return errors.New(RedactConfigError(errOutput, preparedJSON))
+			return fmt.Errorf("external sing-box exited before readiness: %s", RedactConfigError(errOutput, preparedJSON))
 		}
-		if e.exitErr != nil {
-			return fmt.Errorf("external sing-box exited immediately: %w", e.exitErr)
+		if waitErr != nil {
+			return fmt.Errorf("external sing-box exited before readiness: %w", waitErr)
 		}
-		return errors.New("external sing-box exited immediately")
-	case <-time.After(250 * time.Millisecond):
-		return nil
+		return errors.New("external sing-box exited before readiness")
 	}
+
+	// Wait for the authenticated controller instead of assuming that a
+	// spawned process has finished binding its listeners.
+	startCtx, stopWaiting := context.WithTimeout(ctx, 10*time.Second)
+	defer stopWaiting()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	client := NewClashClient(clashAddr, clashSecret)
+	for err == nil {
+		select {
+		case <-done:
+			err = exitError()
+		case <-startCtx.Done():
+			err = fmt.Errorf("wait for external sing-box readiness: %w", startCtx.Err())
+		case <-ticker.C:
+			checkCtx, cancel := context.WithTimeout(startCtx, 250*time.Millisecond)
+			version, checkErr := client.Version(checkCtx)
+			cancel()
+			if checkErr == nil && version != "" && startCtx.Err() == nil {
+				select {
+				case <-done:
+					err = exitError()
+				default:
+					e.running = true
+					return nil
+				}
+			}
+		}
+	}
+	return errors.Join(err, e.stopLocked())
 }
 
 func (e *ExternalEngine) stopLocked() error {
@@ -313,8 +334,7 @@ func (e *ExternalEngine) stopLocked() error {
 		}
 	}
 
-	// Unlock while waiting briefly for the monitor goroutine to finish cmd.Wait().
-	e.mu.Unlock()
+	// The monitor closes done before acquiring mu to update the engine state.
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
@@ -329,8 +349,6 @@ func (e *ExternalEngine) stopLocked() error {
 		case <-time.After(2 * time.Second):
 		}
 	}
-	e.mu.Lock()
-
 	if cancel != nil {
 		cancel()
 	}

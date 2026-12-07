@@ -14,7 +14,7 @@ import (
 	"sub2proxy/internal/model"
 )
 
-const defaultFeedListenAddr = "127.0.0.1:18080"
+const defaultFeedListenAddr = "127.0.0.1:38470"
 
 // FeedProvider supplies live proxy bindings, settings, and daemon status to FeedServer.
 type FeedProvider interface {
@@ -27,13 +27,11 @@ type FeedProvider interface {
 type FeedServer struct {
 	provider FeedProvider
 
+	changeMu   sync.Mutex
 	mu         sync.Mutex
 	server     *http.Server
 	listener   net.Listener
-	done       chan struct{}
 	configAddr string
-	listenAddr string
-	running    bool
 }
 
 // NewFeedServer constructs a new FeedServer backed by provider.
@@ -50,151 +48,149 @@ func (s *FeedServer) Handler() http.Handler {
 	mux.HandleFunc("/proxies.json", s.handleJSON)
 	mux.HandleFunc("/proxies.txt", s.handleTXT)
 	mux.HandleFunc("/health", s.handleHealth)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.Host)
+		if err != nil {
+			host = strings.Trim(r.Host, "[]")
+		}
+		if !isLoopbackHost(host) {
+			writeFeedError(w, http.StatusForbidden, "invalid_host", "feed requests must use a loopback host")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
-// Start starts the HTTP feed server on listenAddr (defaulting to 127.0.0.1:18080).
+// Start starts the HTTP feed server on listenAddr (defaulting to 127.0.0.1:38470).
 func (s *FeedServer) Start(listenAddr string) error {
+	return s.Reconfigure(true, listenAddr)
+}
+
+// Stop gracefully shuts down the feed server if it is running.
+func (s *FeedServer) Stop(ctx context.Context) error {
+	s.changeMu.Lock()
+	defer s.changeMu.Unlock()
+	old, listener := s.swap(nil, nil, "")
+	return stopFeed(ctx, old, listener)
+}
+
+// Reconfigure toggles the feed server on/off or restarts it on a new listen address.
+func (s *FeedServer) Reconfigure(enabled bool, listenAddr string) error {
+	return s.ReconfigureAndCommit(enabled, listenAddr, nil)
+}
+
+// ReconfigureAndCommit prepares a new listener before committing settings. A failed
+// bind or commit leaves the existing listener in place.
+func (s *FeedServer) ReconfigureAndCommit(enabled bool, listenAddr string, commit func() error) error {
+	s.changeMu.Lock()
+	defer s.changeMu.Unlock()
 	addr := strings.TrimSpace(listenAddr)
 	if addr == "" {
 		addr = defaultFeedListenAddr
 	}
 
-	s.mu.Lock()
-	if s.running {
-		if s.configAddr == addr || s.listenAddr == addr {
-			s.mu.Unlock()
-			return nil
+	var listener net.Listener
+	var srv *http.Server
+	if enabled {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || !isLoopbackHost(host) {
+			return fmt.Errorf("feed listen address %q must be a loopback host and port", addr)
 		}
+		if strings.EqualFold(host, "localhost") {
+			host = "127.0.0.1"
+		}
+		bindAddr := net.JoinHostPort(host, port)
+		s.mu.Lock()
+		same := s.listener != nil && (s.configAddr == addr || s.listener.Addr().String() == bindAddr)
 		s.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := s.Stop(ctx)
-		cancel()
-		if err != nil {
+		if !same {
+			listener, err = net.Listen("tcp", bindAddr)
+			if err != nil {
+				return fmt.Errorf("listen feed server on %q: %w", addr, err)
+			}
+			srv = &http.Server{
+				Handler:           s.Handler(),
+				ReadHeaderTimeout: 5 * time.Second,
+				WriteTimeout:      15 * time.Second,
+				IdleTimeout:       60 * time.Second,
+			}
+		}
+	}
+	if commit != nil {
+		if err := commit(); err != nil {
+			if listener != nil {
+				_ = listener.Close()
+			}
 			return err
 		}
-		s.mu.Lock()
+	}
+	if enabled && listener == nil {
+		return nil
 	}
 
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		s.mu.Unlock()
-		return fmt.Errorf("listen feed server on %q: %w", addr, err)
+	old, oldListener := s.swap(srv, listener, addr)
+	if srv != nil {
+		go s.serve(srv, listener)
 	}
-
-	srv := &http.Server{
-		Handler:           s.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
-		WriteTimeout:      15 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
-	done := make(chan struct{})
-
-	s.server = srv
-	s.listener = ln
-	s.done = done
-	s.configAddr = addr
-	s.listenAddr = ln.Addr().String()
-	s.running = true
-	s.mu.Unlock()
-
-	go func() {
-		defer close(done)
-		err := srv.Serve(ln)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			s.mu.Lock()
-			if s.server == srv {
-				s.running = false
-				s.server = nil
-				s.listener = nil
-				s.listenAddr = ""
-				s.configAddr = ""
-			}
-			s.mu.Unlock()
-		}
-	}()
-
+	// The change is already committed. Force-close the retired server if it
+	// cannot finish its in-flight requests within the shutdown timeout.
+	_ = stopFeed(nil, old, oldListener)
 	return nil
 }
 
-// Stop gracefully shuts down the feed server if it is running.
-func (s *FeedServer) Stop(ctx context.Context) error {
+func (s *FeedServer) swap(srv *http.Server, listener net.Listener, addr string) (*http.Server, net.Listener) {
 	s.mu.Lock()
-	if !s.running || s.server == nil {
-		s.running = false
-		s.server = nil
-		s.listener = nil
-		s.listenAddr = ""
-		s.configAddr = ""
-		s.mu.Unlock()
+	defer s.mu.Unlock()
+	old, oldListener := s.server, s.listener
+	s.server, s.listener, s.configAddr = srv, listener, addr
+	return old, oldListener
+}
+
+func (s *FeedServer) serve(srv *http.Server, listener net.Listener) {
+	_ = srv.Serve(listener)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.server == srv {
+		s.server, s.listener, s.configAddr = nil, nil, ""
+	}
+}
+
+func stopFeed(ctx context.Context, srv *http.Server, listener net.Listener) error {
+	if srv == nil {
 		return nil
 	}
-	srv := s.server
-	done := s.done
-	s.running = false
-	s.server = nil
-	s.listener = nil
-	s.listenAddr = ""
-	s.configAddr = ""
-	s.mu.Unlock()
-
 	if ctx == nil {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 	}
-
 	err := srv.Shutdown(ctx)
-	if done != nil {
-		<-done
+	_ = listener.Close() // Serve may not have been scheduled yet.
+	if err != nil {
+		return errors.Join(err, srv.Close())
 	}
-	return err
+	return nil
 }
 
-// Reconfigure toggles the feed server on/off or restarts it on a new listen address.
-func (s *FeedServer) Reconfigure(enabled bool, listenAddr string) error {
-	if !enabled {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		return s.Stop(ctx)
-	}
-
-	addr := strings.TrimSpace(listenAddr)
-	if addr == "" {
-		addr = defaultFeedListenAddr
-	}
-
-	s.mu.Lock()
-	sameRunning := s.running && (s.configAddr == addr || s.listenAddr == addr)
-	s.mu.Unlock()
-	if sameRunning {
-		return nil
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	stopErr := s.Stop(ctx)
-	cancel()
-	if stopErr != nil {
-		return stopErr
-	}
-	return s.Start(addr)
+func isLoopbackHost(host string) bool {
+	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
 }
 
 // ListenAddr returns the active bound network address, or empty string if stopped.
 func (s *FeedServer) ListenAddr() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.running {
+	if s.listener == nil {
 		return ""
 	}
-	return s.listenAddr
+	return s.listener.Addr().String()
 }
 
 // IsRunning reports whether the feed server is currently accepting connections.
 func (s *FeedServer) IsRunning() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.running
+	return s.listener != nil
 }
 
 func (s *FeedServer) handleCSV(w http.ResponseWriter, r *http.Request) {

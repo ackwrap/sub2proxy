@@ -2,6 +2,7 @@ package exporter
 
 import (
 	"bytes"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -103,7 +104,7 @@ func IsBindingAlive(b model.PortBinding) bool {
 	if b.VerifyStatus == "ok" {
 		return true
 	}
-	if b.VerifyStatus != "error" && (b.NodeStatus == "alive" || b.TargetType == "group") {
+	if b.VerifyStatus != "error" && b.TargetType == "node" && b.NodeStatus == "alive" {
 		return true
 	}
 	return false
@@ -112,6 +113,13 @@ func IsBindingAlive(b model.PortBinding) bool {
 // Render filters bindings and renders them in the requested export format.
 // When req.FilePath is non-empty, the rendered content is atomically written to disk.
 func Render(bindings []model.PortBinding, req model.ExportRequest, settings model.Settings) (*model.ExportResponse, error) {
+	return RenderContext(context.Background(), bindings, req, settings)
+}
+
+func RenderContext(ctx context.Context, bindings []model.PortBinding, req model.ExportRequest, settings model.Settings) (*model.ExportResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	format := strings.ToLower(strings.TrimSpace(req.Format))
 	if format == "" {
 		format = "csv"
@@ -156,7 +164,7 @@ func Render(bindings []model.PortBinding, req model.ExportRequest, settings mode
 
 	filePath := strings.TrimSpace(req.FilePath)
 	if filePath != "" {
-		if err := WriteAtomic(filePath, []byte(content)); err != nil {
+		if err := WriteAtomicContext(ctx, filePath, []byte(content)); err != nil {
 			return nil, fmt.Errorf("write export file %q: %w", filePath, err)
 		}
 	}
@@ -173,6 +181,13 @@ func Render(bindings []model.PortBinding, req model.ExportRequest, settings mode
 
 // WriteAtomic writes data to a temporary file in the target's parent directory and renames it into place.
 func WriteAtomic(path string, data []byte) error {
+	return WriteAtomicContext(context.Background(), path, data)
+}
+
+func WriteAtomicContext(ctx context.Context, path string, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return errors.New("empty file path")
@@ -204,6 +219,9 @@ func WriteAtomic(path string, data []byte) error {
 		return err
 	}
 	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
@@ -349,8 +367,6 @@ func buildEntry(b model.PortBinding, req model.ExportRequest, settings model.Set
 		status = b.VerifyStatus
 	case b.NodeStatus != "":
 		status = b.NodeStatus
-	case b.TargetType == "group":
-		status = "ok"
 	}
 
 	return JSONExportEntry{

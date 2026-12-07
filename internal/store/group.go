@@ -28,7 +28,9 @@ SELECT
 	(SELECT COUNT(*) FROM proxy_pools pp WHERE pp.source_type = 'group' AND pp.source_id = g.id) AS bound_pool_count,
 	g.selected_node_uid,
 	g.created_at,
-	g.updated_at
+	g.updated_at,
+	COALESCE(g.regional_subscription_id, 0),
+	g.regional_template
 FROM node_groups g
 `
 
@@ -60,6 +62,8 @@ func scanNodeGroup(scanner interface{ Scan(dest ...any) error }) (model.NodeGrou
 		&g.SelectedNodeUID,
 		&g.CreatedAt,
 		&g.UpdatedAt,
+		&g.RegionalSubscriptionID,
+		&g.RegionalTemplate,
 	)
 	if err != nil {
 		return model.NodeGroup{}, err
@@ -147,8 +151,8 @@ func (s *Store) CreateNodeGroup(req model.NodeGroupRequest, isTemplate bool) (*m
 			name, type, filter_subscriptions, filter_protocols,
 			filter_include, filter_exclude, pinned_node_uids, excluded_node_uids,
 			test_url, test_interval_sec, tolerance_ms, priority,
-			enabled, is_template, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			enabled, is_template, created_at, updated_at, regional_subscription_id, regional_template
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, 0), ?)`,
 		strings.TrimSpace(req.Name),
 		groupType,
 		strings.TrimSpace(req.FilterSubscriptions),
@@ -165,6 +169,8 @@ func (s *Store) CreateNodeGroup(req model.NodeGroupRequest, isTemplate bool) (*m
 		boolToInt(isTemplate),
 		now,
 		now,
+		req.RegionalSubscriptionID,
+		req.RegionalTemplate,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("store: create node group: %w", err)
@@ -231,7 +237,16 @@ func (s *Store) UpdateNodeGroup(id int64, req model.NodeGroupRequest) (*model.No
 
 // DeleteNodeGroup removes a node group by ID.
 func (s *Store) DeleteNodeGroup(id int64) error {
-	res, err := s.db.Exec(`DELETE FROM node_groups WHERE id = ?`, id)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: begin delete node group: %w", err)
+	}
+	defer rollbackQuietly(tx)
+	if _, err := tx.Exec(`DELETE FROM proxy_pools WHERE source_type = 'group' AND source_id = ?
+		AND regional_managed = 1`, id); err != nil {
+		return fmt.Errorf("store: delete managed regional pools: %w", err)
+	}
+	res, err := tx.Exec(`DELETE FROM node_groups WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("store: delete node group %d: %w", id, err)
 	}
@@ -242,7 +257,7 @@ func (s *Store) DeleteNodeGroup(id int64) error {
 	if affected == 0 {
 		return ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 // SetGroupSelectedNode persists the active selected node UID for a selector group.

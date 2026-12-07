@@ -30,9 +30,11 @@ type mockBackend struct {
 	exportTargets []model.ExportTarget
 	syncHistory   []model.SyncHistory
 
-	reloaded   bool
-	stopped    bool
-	lastExport model.ExportRequest
+	reloaded            bool
+	stopped             bool
+	lastExport          model.ExportRequest
+	regionalLaunchCalls int
+	lastRegionalLaunch  model.RegionalLaunchRequest
 }
 
 func newMockBackend() *mockBackend {
@@ -55,7 +57,7 @@ func newMockBackend() *mockBackend {
 			DownloadRate:      51200,
 			ActiveConnections: 3,
 			FeedAPIEnabled:    true,
-			FeedAPIListen:     "127.0.0.1:18080",
+			FeedAPIListen:     "127.0.0.1:38470",
 		},
 		settings: model.DefaultSettings(),
 		uaOptions: []model.UserAgentOption{
@@ -511,6 +513,38 @@ func (b *mockBackend) PreviewPool(req model.ProxyPoolRequest) (*model.PoolPrevie
 		Warnings:     []string{"Port 20000 busy, shifted to 20001"},
 		Bindings: []model.PortBinding{
 			{Listen: "127.0.0.1", Port: 20001, Protocol: req.Protocol, TargetName: "🇭🇰 香港 01"},
+		},
+	}, nil
+}
+func (b *mockBackend) StartRegionalProxies(ctx context.Context, req model.RegionalLaunchRequest) (*model.RegionalLaunchResult, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.regionalLaunchCalls++
+	b.lastRegionalLaunch = req
+	proto := req.Protocol
+	if proto == "" {
+		proto = "mixed"
+	}
+	listen := req.Listen
+	if listen == "" {
+		listen = "127.0.0.1"
+	}
+	startPort := req.StartPort
+	if startPort <= 0 {
+		startPort = 20000
+	}
+	return &model.RegionalLaunchResult{
+		SyncedSubscriptions: 1,
+		GroupsCreated:       2,
+		GroupsMatched:       3,
+		PoolsCreated:        2,
+		PoolsUpdated:        1,
+		TotalBindings:       3,
+		ExportedPath:        req.ExportCSVPath,
+		Bindings: []model.PortBinding{
+			{ID: 101, Port: startPort, Protocol: proto, Listen: listen, TargetType: "group", TargetName: "🇭🇰 香港节点", Enabled: true},
+			{ID: 102, Port: startPort + 1, Protocol: proto, Listen: listen, TargetType: "group", TargetName: "🇯🇵 日本节点", Enabled: true},
+			{ID: 103, Port: startPort + 2, Protocol: proto, Listen: listen, TargetType: "group", TargetName: "自动选择", Enabled: true},
 		},
 	}, nil
 }
@@ -1230,5 +1264,257 @@ func TestMultiPoolNextFreePortAndScopeToggle(t *testing.T) {
 	sendKey(m, "f")
 	if m.proxyScopeSelected || len(m.visibleBindings()) != 7 {
 		t.Fatalf("expected back to All Pools (7 bindings), scope=%v len=%d", m.proxyScopeSelected, len(m.visibleBindings()))
+	}
+}
+
+func TestStartRegionalProxiesModalENAndZH(t *testing.T) {
+	mb, _, cli := startTestServer(t)
+	m := NewModel(Options{Client: cli, DataDir: t.TempDir()})
+	defer m.Close()
+	execCmd(m, m.Init())
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// 1. Open from [1] Subs via 'S': pre-selects subscription #1 & sync_first=true
+	execCmd(m, sendKey(m, "1"))
+	if !strings.Contains(m.View(), "[S]Start Regions") {
+		t.Fatalf("expected Subs footer to advertise [S]Start Regions")
+	}
+	sendKey(m, "S")
+	if m.formModal == nil || m.formModal.ID != "pool.start_regions" {
+		t.Fatalf("expected pool.start_regions modal open from Subs, got %v", m.formModal)
+	}
+	if !strings.Contains(m.View(), "Start Regional Mixed Proxies") {
+		t.Fatalf("expected English modal title rendered")
+	}
+	if got := m.formModal.String("sub_scope"); got != "1" {
+		t.Fatalf("expected sub_scope='1' pre-selected from Subs, got %q", got)
+	}
+	if !m.formModal.Bool("sync_first") {
+		t.Fatalf("expected sync_first=true when opened from Subs")
+	}
+	if got := m.formModal.String("mode"); got != "gateway" {
+		t.Fatalf("expected default mode='gateway', got %q", got)
+	}
+	if got := m.formModal.String("protocol"); got != "mixed" {
+		t.Fatalf("expected default protocol='mixed', got %q", got)
+	}
+	if !m.formModal.Bool("include_global") {
+		t.Fatalf("expected default include_global=true")
+	}
+	m.formModal.Field("export_csv").Value = "regional.csv"
+
+	// Submit via Ctrl+S -> calls StartRegionalProxies and switches to [4] Proxies with toast
+	execCmd(m, sendKey(m, "ctrl+s"))
+	if m.formModal != nil {
+		t.Fatalf("expected modal closed after submit, err=%s", m.formModal.ErrorMsg)
+	}
+	if m.ActiveTab() != TabProxies {
+		t.Fatalf("expected active tab switched to TabProxies, got %v", m.ActiveTab())
+	}
+	mb.mu.Lock()
+	calls := mb.regionalLaunchCalls
+	lastReq := mb.lastRegionalLaunch
+	mb.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("expected StartRegionalProxies called once, got %d", calls)
+	}
+	if lastReq.SubscriptionID != 1 || !lastReq.SyncFirst || lastReq.Mode != "gateway" || lastReq.Protocol != "mixed" || lastReq.ExportCSVPath != "regional.csv" {
+		t.Fatalf("unexpected RegionalLaunchRequest: %+v", lastReq)
+	}
+	if !strings.Contains(m.toast.Message, "3 group(s) matched") || !strings.Contains(m.toast.Message, "3 active mixed port(s)") || !strings.Contains(m.toast.Message, "regional.csv") {
+		t.Fatalf("unexpected EN launch toast: %q", m.toast.Message)
+	}
+
+	// 2. Open from [2] Groups via 'S': sub_scope=0, sync_first=false
+	execCmd(m, sendKey(m, "2"))
+	if !strings.Contains(m.View(), "[S]Start Regions") {
+		t.Fatalf("expected Groups footer to advertise [S]Start Regions")
+	}
+	sendKey(m, "S")
+	if m.formModal == nil || m.formModal.ID != "pool.start_regions" {
+		t.Fatalf("expected pool.start_regions modal open from Groups")
+	}
+	if got := m.formModal.String("sub_scope"); got != "0" {
+		t.Fatalf("expected sub_scope='0' from Groups, got %q", got)
+	}
+	if m.formModal.Bool("sync_first") {
+		t.Fatalf("expected sync_first=false from Groups")
+	}
+	sendKey(m, "esc")
+
+	// 3. Open from [4] Proxies via 'S'
+	execCmd(m, sendKey(m, "4"))
+	if !strings.Contains(m.View(), "[S]Start Regions") {
+		t.Fatalf("expected Proxies footer to advertise [S]Start Regions")
+	}
+	sendKey(m, "S")
+	if m.formModal == nil || m.formModal.ID != "pool.start_regions" {
+		t.Fatalf("expected pool.start_regions modal open from Proxies")
+	}
+	sendKey(m, "esc")
+
+	// 4. Open via Ctrl+P Command Palette
+	sendKey(m, "ctrl+p")
+	for _, ch := range "Regional" {
+		sendKey(m, string(ch))
+	}
+	sendKey(m, "enter")
+	if m.formModal == nil || m.formModal.ID != "pool.start_regions" {
+		t.Fatalf("expected Command Palette pools.start_regions to open modal")
+	}
+	sendKey(m, "esc")
+
+	// 5. Filter Preview modal subtitle on [1] Subs shows Built-in Junk Filter ON/OFF
+	execCmd(m, sendKey(m, "1"))
+	sendKey(m, "f")
+	if m.formModal == nil || !strings.Contains(m.formModal.Subtitle, "Built-in Junk Filter: ON") {
+		t.Fatalf("expected Filter Preview subtitle to show Built-in Junk Filter: ON, got %q", m.formModal.Subtitle)
+	}
+	sendKey(m, "esc")
+
+	// 6. Switch to Chinese (zh) and test full Start Regional Proxies flow
+	m.settings.Language = "zh"
+	execCmd(m, sendKey(m, "2"))
+	if !strings.Contains(m.View(), "[S]按地区启动") {
+		t.Fatalf("expected Chinese Groups footer to advertise [S]按地区启动")
+	}
+	sendKey(m, "S")
+	if m.formModal == nil || m.formModal.ID != "pool.start_regions" {
+		t.Fatalf("expected pool.start_regions modal open in ZH")
+	}
+	if !strings.Contains(m.View(), "一键按地区启动混合代理") {
+		t.Fatalf("expected Chinese modal title rendered")
+	}
+	execCmd(m, sendKey(m, "ctrl+s"))
+	if m.formModal != nil {
+		t.Fatalf("expected ZH modal closed after submit, err=%s", m.formModal.ErrorMsg)
+	}
+	if m.ActiveTab() != TabProxies {
+		t.Fatalf("expected active tab switched to TabProxies in ZH, got %v", m.ActiveTab())
+	}
+	if !strings.Contains(m.toast.Message, "按地区") || !strings.Contains(m.toast.Message, "3 个活跃 mixed 端口") {
+		t.Fatalf("unexpected ZH launch toast: %q", m.toast.Message)
+	}
+	mb.mu.Lock()
+	calls = mb.regionalLaunchCalls
+	mb.mu.Unlock()
+	if calls != 2 {
+		t.Fatalf("expected StartRegionalProxies called twice total, got %d", calls)
+	}
+}
+
+func TestSettingsBuiltinJunkFilterAndAutoGroupToggle(t *testing.T) {
+	mb, _, cli := startTestServer(t)
+	m := NewModel(Options{Client: cli, DataDir: t.TempDir()})
+	defer m.Close()
+	execCmd(m, m.Init())
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// Navigate to [5] Logs & Settings -> Settings sub-tab
+	execCmd(m, sendKey(m, "5"))
+	sendKey(m, "]")
+	sendKey(m, "]")
+	if m.systemSubTab != 2 {
+		t.Fatalf("expected systemSubTab=2 (Settings), got %d", m.systemSubTab)
+	}
+
+	findRow := func(key string) int {
+		for i, r := range m.settingsRows() {
+			if r.key == key {
+				return i
+			}
+		}
+		return -1
+	}
+
+	junkIdx := findRow("builtin_junk_filter")
+	regexIdx := findRow("builtin_junk_regex")
+	autoIdx := findRow("auto_group_on_sync")
+	if junkIdx < 0 || regexIdx < 0 || autoIdx < 0 {
+		t.Fatalf("expected builtin_junk_filter, builtin_junk_regex, auto_group_on_sync rows; got idx=%d,%d,%d", junkIdx, regexIdx, autoIdx)
+	}
+
+	// Default settings have both toggles ON
+	if !m.settings.BuiltinJunkFilter || !m.settings.AutoGroupOnSync {
+		t.Fatalf("expected default BuiltinJunkFilter=true and AutoGroupOnSync=true")
+	}
+
+	// Toggle builtin_junk_filter via Enter -> false, persisted via SaveSettings
+	m.settingCursor = junkIdx
+	execCmd(m, sendKey(m, "enter"))
+	mb.mu.Lock()
+	savedJunk := mb.settings.BuiltinJunkFilter
+	mb.mu.Unlock()
+	if savedJunk || m.settings.BuiltinJunkFilter {
+		t.Fatalf("expected builtin_junk_filter toggled to false and saved, got model=%v backend=%v", m.settings.BuiltinJunkFilter, savedJunk)
+	}
+
+	// Toggle auto_group_on_sync via Space -> false, persisted via SaveSettings
+	m.settingCursor = autoIdx
+	execCmd(m, sendKey(m, " "))
+	mb.mu.Lock()
+	savedAuto := mb.settings.AutoGroupOnSync
+	mb.mu.Unlock()
+	if savedAuto || m.settings.AutoGroupOnSync {
+		t.Fatalf("expected auto_group_on_sync toggled to false and saved, got model=%v backend=%v", m.settings.AutoGroupOnSync, savedAuto)
+	}
+
+	// Press Enter on builtin_junk_regex -> opens focused editor, save custom regex, then empty resets to default
+	m.settingCursor = regexIdx
+	sendKey(m, "enter")
+	if m.formModal == nil || m.formModal.ID != "settings.single" {
+		t.Fatalf("expected settings.single modal open for builtin_junk_regex")
+	}
+	m.formModal.Field("value").Value = "(?i)custom-ad|expire"
+	execCmd(m, sendKey(m, "ctrl+s"))
+	if m.formModal != nil {
+		t.Fatalf("expected single setting modal closed after submit")
+	}
+	mb.mu.Lock()
+	savedRegex := mb.settings.BuiltinJunkRegex
+	mb.mu.Unlock()
+	if savedRegex != "(?i)custom-ad|expire" {
+		t.Fatalf("expected custom BuiltinJunkRegex saved, got %q", savedRegex)
+	}
+
+	// Clear regex -> resets to model.DefaultBuiltinJunkRegex
+	sendKey(m, "enter")
+	m.formModal.Field("value").Value = ""
+	execCmd(m, sendKey(m, "ctrl+s"))
+	mb.mu.Lock()
+	savedRegex = mb.settings.BuiltinJunkRegex
+	mb.mu.Unlock()
+	if savedRegex != model.DefaultBuiltinJunkRegex {
+		t.Fatalf("expected empty regex to reset to DefaultBuiltinJunkRegex, got %q", savedRegex)
+	}
+
+	// Full Settings Editor ('e'): verify all 3 fields exist and persist when submitted
+	sendKey(m, "e")
+	if m.formModal == nil || m.formModal.ID != "settings.edit" {
+		t.Fatalf("expected settings.edit modal open")
+	}
+	if m.formModal.Field("builtin_junk_filter") == nil || m.formModal.Field("builtin_junk_regex") == nil || m.formModal.Field("auto_group_on_sync") == nil {
+		t.Fatalf("expected full settings modal to contain builtin_junk_filter, builtin_junk_regex, auto_group_on_sync")
+	}
+	m.formModal.Field("builtin_junk_filter").BoolValue = true
+	m.formModal.Field("auto_group_on_sync").BoolValue = true
+	m.formModal.Field("builtin_junk_regex").Value = "(?i)promo|notice"
+	execCmd(m, sendKey(m, "ctrl+s"))
+	if m.formModal != nil {
+		t.Fatalf("expected settings.edit closed after submit, err=%s", m.formModal.ErrorMsg)
+	}
+	mb.mu.Lock()
+	finalSettings := mb.settings
+	mb.mu.Unlock()
+	if !finalSettings.BuiltinJunkFilter || !finalSettings.AutoGroupOnSync || finalSettings.BuiltinJunkRegex != "(?i)promo|notice" {
+		t.Fatalf("expected full settings modal to persist all 3 fields, got %+v", finalSettings)
+	}
+
+	// Verify Chinese labels in Settings view
+	m.settings.Language = "zh"
+	m.settingCursor = autoIdx
+	zhView := m.View()
+	if !strings.Contains(zhView, "内置垃圾节点过滤") || !strings.Contains(zhView, "同步自动按地区分组") {
+		t.Fatalf("expected Chinese labels for new settings rows in Settings view")
 	}
 }

@@ -30,6 +30,7 @@ SELECT
 	p.auth_password,
 	p.sync_mode,
 	p.enabled,
+	p.regional_managed,
 	COUNT(pb.id) AS binding_count,
 	COALESCE(SUM(CASE
 		WHEN pb.id IS NOT NULL AND pb.enabled = 1
@@ -50,13 +51,14 @@ SELECT
 	pp.kind AS pool_kind,
 	pb.port,
 	pb.protocol,
+	pb.slot_protocol,
 	pb.listen,
 	pb.target_type,
 	pb.target_ref,
 	CASE
 		WHEN pb.target_type = 'group' THEN COALESCE(g.name, pb.target_ref)
 		WHEN n.name_overridden = 1 AND n.custom_name != '' THEN n.custom_name
-		ELSE COALESCE(n.name, pb.target_ref)
+		ELSE COALESCE(sn.name, pb.target_ref)
 	END AS target_name,
 	CASE
 		WHEN pb.target_type = 'group' THEN COALESCE(g.name, '')
@@ -80,7 +82,12 @@ SELECT
 FROM port_bindings pb
 JOIN proxy_pools pp ON pp.id = pb.pool_id
 LEFT JOIN nodes n ON pb.target_type = 'node' AND pb.target_ref = n.uid
-LEFT JOIN subscriptions s ON s.id = n.subscription_id
+LEFT JOIN subscription_nodes sn ON sn.node_uid = n.uid AND sn.subscription_id = COALESCE(
+	(SELECT member.subscription_id FROM subscription_nodes member
+	 WHERE member.node_uid = n.uid AND pp.source_type = 'subscription' AND member.subscription_id = pp.source_id),
+	(SELECT MIN(member.subscription_id) FROM subscription_nodes member WHERE member.node_uid = n.uid)
+)
+LEFT JOIN subscriptions s ON s.id = sn.subscription_id
 LEFT JOIN node_groups g ON pb.target_type = 'group' AND CAST(g.id AS TEXT) = pb.target_ref
 LEFT JOIN node_groups pg ON pp.source_type = 'group' AND pg.id = pp.source_id
 `
@@ -114,6 +121,7 @@ func scanProxyPool(scanner interface{ Scan(dest ...any) error }) (model.ProxyPoo
 		&p.AuthPassword,
 		&p.SyncMode,
 		&enabled,
+		&p.RegionalManaged,
 		&p.BindingCount,
 		&p.AliveBindings,
 		&p.CreatedAt,
@@ -141,6 +149,7 @@ func scanPortBinding(scanner interface{ Scan(dest ...any) error }) (model.PortBi
 		&b.PoolKind,
 		&b.Port,
 		&b.Protocol,
+		&b.SlotProtocol,
 		&b.Listen,
 		&b.TargetType,
 		&b.TargetRef,
@@ -255,8 +264,8 @@ func (s *Store) CreateProxyPool(req model.ProxyPoolRequest) (*model.ProxyPool, e
 			protocol, listen, start_port, fixed_port, max_count,
 			alive_only, max_latency_ms, dedup_exit_ip,
 			auth_mode, auth_username, auth_password, sync_mode,
-			enabled, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			enabled, created_at, updated_at, regional_managed
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		strings.TrimSpace(req.Name),
 		kind,
 		sourceType,
@@ -278,6 +287,7 @@ func (s *Store) CreateProxyPool(req model.ProxyPoolRequest) (*model.ProxyPool, e
 		boolToInt(enabled),
 		now,
 		now,
+		boolToInt(req.RegionalManaged),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("store: create proxy pool: %w", err)
@@ -409,8 +419,11 @@ func (s *Store) ListPortBindings(poolID int64) ([]model.PortBinding, error) {
 
 // GetPortBinding fetches a single enriched port binding by ID.
 func (s *Store) GetPortBinding(id int64) (*model.PortBinding, error) {
-	row := s.db.QueryRow(portBindingSelectSQL+` WHERE pb.id = ?`, id)
-	b, err := scanPortBinding(row)
+	return getPortBinding(s.db, id)
+}
+
+func getPortBinding(db interface{ QueryRow(string, ...any) *sql.Row }, id int64) (*model.PortBinding, error) {
+	b, err := scanPortBinding(db.QueryRow(portBindingSelectSQL+` WHERE pb.id = ?`, id))
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, ErrNotFound
@@ -444,10 +457,10 @@ func (s *Store) ReplacePoolBindings(poolID int64, bindings []model.PortBinding) 
 	if len(bindings) > 0 {
 		stmt, err := tx.Prepare(`
 			INSERT INTO port_bindings (
-				pool_id, port, protocol, listen, target_type, target_ref,
+				id, pool_id, port, protocol, slot_protocol, listen, target_type, target_ref,
 				username, password, verify_status, verify_latency_ms, last_verified_at,
 				enabled, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+			) VALUES (NULLIF(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 		if err != nil {
 			return fmt.Errorf("store: prepare insert port binding: %w", err)
 		}
@@ -458,6 +471,10 @@ func (s *Store) ReplacePoolBindings(poolID int64, bindings []model.PortBinding) 
 			protocol := strings.TrimSpace(b.Protocol)
 			if protocol == "" {
 				protocol = "mixed"
+			}
+			slotProtocol := b.Slot().Protocol
+			if slotProtocol == "" {
+				slotProtocol = protocol
 			}
 			listen := strings.TrimSpace(b.Listen)
 			if listen == "" {
@@ -477,9 +494,11 @@ func (s *Store) ReplacePoolBindings(poolID int64, bindings []model.PortBinding) 
 			}
 
 			if _, err := stmt.Exec(
+				b.ID,
 				poolID,
 				b.Port,
 				protocol,
+				slotProtocol,
 				listen,
 				targetType,
 				strings.TrimSpace(b.TargetRef),
@@ -503,48 +522,126 @@ func (s *Store) ReplacePoolBindings(poolID int64, bindings []model.PortBinding) 
 	return nil
 }
 
-// UpdatePortBinding updates editable fields on a single port binding.
+// UpdatePortBinding persists explicit edits with the row, so rebuilding its pool honors them.
 func (s *Store) UpdatePortBinding(id int64, req model.PortBindingUpdateRequest) (*model.PortBinding, error) {
-	existing, err := s.GetPortBinding(id)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("store: begin edit port binding: %w", err)
+	}
+	defer rollbackQuietly(tx)
+	existing, err := getPortBinding(tx, id)
 	if err != nil {
 		return nil, err
 	}
 
 	port := existing.Port
-	if req.Port != nil {
+	if req.Port != nil && *req.Port != port {
 		port = *req.Port
+	} else {
+		req.Port = nil
 	}
 	protocol := existing.Protocol
-	if req.Protocol != nil && strings.TrimSpace(*req.Protocol) != "" {
-		protocol = strings.TrimSpace(*req.Protocol)
+	if req.Protocol != nil && strings.TrimSpace(*req.Protocol) != "" && strings.TrimSpace(*req.Protocol) != protocol {
+		value := strings.TrimSpace(*req.Protocol)
+		protocol, req.Protocol = value, &value
+	} else {
+		req.Protocol = nil
 	}
 	listen := existing.Listen
-	if req.Listen != nil && strings.TrimSpace(*req.Listen) != "" {
-		listen = strings.TrimSpace(*req.Listen)
+	if req.Listen != nil && strings.TrimSpace(*req.Listen) != "" && strings.TrimSpace(*req.Listen) != listen {
+		value := strings.TrimSpace(*req.Listen)
+		listen, req.Listen = value, &value
+	} else {
+		req.Listen = nil
 	}
 	username := existing.Username
-	if req.Username != nil {
+	if req.Username != nil && *req.Username != username {
 		username = *req.Username
+	} else {
+		req.Username = nil
 	}
 	password := existing.Password
-	if req.Password != nil {
+	if req.Password != nil && *req.Password != password {
 		password = *req.Password
+	} else {
+		req.Password = nil
 	}
 	enabled := existing.Enabled
-	if req.Enabled != nil {
+	if req.Enabled != nil && *req.Enabled != enabled {
 		enabled = *req.Enabled
+	} else {
+		req.Enabled = nil
+	}
+	if req == (model.PortBindingUpdateRequest{}) {
+		return existing, nil
 	}
 
-	_, err = s.db.Exec(`
+	if _, err := tx.Exec(`
 		UPDATE port_bindings
-		SET port = ?, protocol = ?, listen = ?, username = ?, password = ?, enabled = ?, updated_at = ?
+		SET port = ?, protocol = ?, listen = ?, username = ?, password = ?, enabled = ?, updated_at = ?,
+		    verify_status = 'unknown', verify_latency_ms = 0, last_verified_at = 0
 		WHERE id = ?`,
 		port, protocol, listen, username, password, boolToInt(enabled), nowUnix(), id,
-	)
-	if err != nil {
+	); err != nil {
 		return nil, fmt.Errorf("store: update port binding %d: %w", id, err)
 	}
-	return s.GetPortBinding(id)
+	slot := existing.Slot()
+	if _, err := tx.Exec(`
+		INSERT INTO port_binding_overrides (pool_id, target_type, target_ref, slot_protocol,
+			port, protocol, listen, username, password, enabled)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(pool_id, target_type, target_ref, slot_protocol) DO UPDATE SET
+			port = COALESCE(excluded.port, port_binding_overrides.port),
+			protocol = COALESCE(excluded.protocol, port_binding_overrides.protocol),
+			listen = COALESCE(excluded.listen, port_binding_overrides.listen),
+			username = COALESCE(excluded.username, port_binding_overrides.username),
+			password = COALESCE(excluded.password, port_binding_overrides.password),
+			enabled = COALESCE(excluded.enabled, port_binding_overrides.enabled),
+			removed = 0`,
+		existing.PoolID, slot.TargetType, slot.TargetRef, slot.Protocol,
+		req.Port, req.Protocol, req.Listen, req.Username, req.Password, req.Enabled,
+	); err != nil {
+		return nil, fmt.Errorf("store: save port binding overrides %d: %w", id, err)
+	}
+	updated, err := getPortBinding(tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("store: commit port binding edit %d: %w", id, err)
+	}
+	return updated, nil
+}
+
+func (s *Store) ListPortBindingOverrides(poolID int64) (map[model.PortBindingSlot]model.PortBindingOverride, error) {
+	rows, err := s.db.Query(`
+		SELECT target_type, target_ref, slot_protocol, port, protocol, listen, username, password, enabled, removed
+		FROM port_binding_overrides WHERE pool_id = ?`, poolID)
+	if err != nil {
+		return nil, fmt.Errorf("store: list port binding overrides: %w", err)
+	}
+	defer rows.Close()
+	overrides := make(map[model.PortBindingSlot]model.PortBindingOverride)
+	for rows.Next() {
+		var slot model.PortBindingSlot
+		var override model.PortBindingOverride
+		if err := rows.Scan(&slot.TargetType, &slot.TargetRef, &slot.Protocol, &override.Port,
+			&override.Protocol, &override.Listen, &override.Username, &override.Password,
+			&override.Enabled, &override.Excluded); err != nil {
+			return nil, fmt.Errorf("store: scan port binding override: %w", err)
+		}
+		overrides[slot] = override
+	}
+	return overrides, rows.Err()
+}
+
+func (s *Store) HasOtherPortOverride(b model.PortBinding, port int) (bool, error) {
+	slot := b.Slot()
+	var exists bool
+	err := s.db.QueryRow(`SELECT EXISTS (SELECT 1 FROM port_binding_overrides
+		WHERE port = ? AND removed = 0 AND NOT (pool_id = ? AND target_type = ? AND target_ref = ? AND slot_protocol = ?))`,
+		port, b.PoolID, slot.TargetType, slot.TargetRef, slot.Protocol).Scan(&exists)
+	return exists, err
 }
 
 // UpdatePortBindingVerify persists end-to-end local proxy verification results.
@@ -568,18 +665,31 @@ func (s *Store) UpdatePortBindingVerify(id int64, status string, latencyMS int, 
 	return nil
 }
 
-// DeletePortBinding deletes a single port binding by ID.
+// DeletePortBinding deletes a binding and excludes its slot from future rebuilds.
 func (s *Store) DeletePortBinding(id int64) error {
-	res, err := s.db.Exec(`DELETE FROM port_bindings WHERE id = ?`, id)
+	tx, err := s.db.Begin()
 	if err != nil {
+		return fmt.Errorf("store: begin delete port binding: %w", err)
+	}
+	defer rollbackQuietly(tx)
+	binding, err := getPortBinding(tx, id)
+	if err != nil {
+		return err
+	}
+	slot := binding.Slot()
+	if _, err := tx.Exec(`
+		INSERT INTO port_binding_overrides (pool_id, target_type, target_ref, slot_protocol, removed)
+		VALUES (?, ?, ?, ?, 1)
+		ON CONFLICT(pool_id, target_type, target_ref, slot_protocol) DO UPDATE SET
+			removed = 1, port = NULL, protocol = NULL, listen = NULL, username = NULL, password = NULL, enabled = NULL`,
+		binding.PoolID, slot.TargetType, slot.TargetRef, slot.Protocol); err != nil {
+		return fmt.Errorf("store: exclude port binding %d: %w", id, err)
+	}
+	if _, err := tx.Exec(`DELETE FROM port_bindings WHERE id = ?`, id); err != nil {
 		return fmt.Errorf("store: delete port binding %d: %w", id, err)
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("store: delete port binding rows affected: %w", err)
-	}
-	if affected == 0 {
-		return ErrNotFound
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit port binding deletion %d: %w", id, err)
 	}
 	return nil
 }
@@ -592,9 +702,14 @@ func (s *Store) ListUsedPorts(excludePoolID int64) (map[int]bool, error) {
 		err  error
 	)
 	if excludePoolID > 0 {
-		rows, err = s.db.Query(`SELECT DISTINCT port FROM port_bindings WHERE pool_id != ?`, excludePoolID)
+		rows, err = s.db.Query(`
+			SELECT port FROM port_bindings WHERE pool_id != ?
+			UNION SELECT port FROM port_binding_overrides WHERE pool_id != ? AND port IS NOT NULL AND removed = 0`,
+			excludePoolID, excludePoolID)
 	} else {
-		rows, err = s.db.Query(`SELECT DISTINCT port FROM port_bindings`)
+		rows, err = s.db.Query(`
+			SELECT port FROM port_bindings
+			UNION SELECT port FROM port_binding_overrides WHERE port IS NOT NULL AND removed = 0`)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("store: list used ports: %w", err)

@@ -113,6 +113,84 @@ func seedNodes(t *testing.T, st *store.Store, subID int64, specs []model.Node) {
 	}
 }
 
+func TestDynamicPoolKeepsEditsAndExclusionsAfterReopen(t *testing.T) {
+	st, subID := openTestStore(t)
+	spec := model.Node{UID: "node-1", Name: "One", Enabled: true}
+	seedNodes(t, st, subID, []model.Node{spec})
+	svc := NewService(st, nil, nil)
+	freePort := func(string, int) bool { return true }
+	svc.SetPortCheck(freePort)
+	req := model.ProxyPoolRequest{
+		Name: "dynamic", Kind: "batch", SourceType: "subscription", SourceID: subID,
+		Protocol: "dual", StartPort: 28500, AuthMode: "random", SyncMode: "dynamic",
+	}
+	created, err := svc.CreatePool(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings, err := svc.ListBindings(created.ID)
+	if err != nil || len(bindings) != 2 {
+		t.Fatalf("expected two protocol slots: %+v, %v", bindings, err)
+	}
+	port, protocol, listen := 28507, "http", "127.0.0.2"
+	user, pass, disabled := "override", "new-credentials", false
+	_, err = svc.UpdateBinding(bindings[0].ID, model.PortBindingUpdateRequest{
+		Port: &port, Protocol: &protocol, Listen: &listen, Username: &user, Password: &pass, Enabled: &disabled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.DeleteBinding(bindings[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	check := func(svc *Service) {
+		t.Helper()
+		current, err := svc.ListBindings(created.ID)
+		if err != nil || len(current) != 1 {
+			t.Fatalf("deleted slot reappeared: %+v, %v", current, err)
+		}
+		b := current[0]
+		if b.Enabled || b.Port != port || b.Protocol != protocol || b.Listen != listen || b.Username != user || b.Password != pass {
+			t.Fatalf("binding override was lost: %+v", b)
+		}
+	}
+	if err := svc.ReconcileDynamicPools(); err != nil {
+		t.Fatal(err)
+	}
+	check(svc)
+	req.Enabled = &disabled
+	if _, err := svc.UpdatePool(created.ID, req); err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	req.Enabled = &enabled
+	if _, err := svc.UpdatePool(created.ID, req); err != nil {
+		t.Fatal(err)
+	}
+	check(svc)
+
+	dbPath := st.DBPath()
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err = store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	svc = NewService(st, nil, nil)
+	svc.SetPortCheck(freePort)
+	seedNodes(t, st, subID, nil)
+	if err := svc.ReconcileDynamicPools(); err != nil {
+		t.Fatal(err)
+	}
+	seedNodes(t, st, subID, []model.Node{spec})
+	if err := svc.ReconcileDynamicPools(); err != nil {
+		t.Fatal(err)
+	}
+	check(svc)
+}
+
 func TestBatchPoolAndStickyPortPreservation(t *testing.T) {
 	st, subID := openTestStore(t)
 	seedNodes(t, st, subID, []model.Node{
@@ -315,7 +393,7 @@ func TestBatchFilteringAndSorting(t *testing.T) {
 	st, subID := openTestStore(t)
 	seedNodes(t, st, subID, []model.Node{
 		{UID: "n-disabled", Name: "Disabled", Type: "vless", Enabled: false, Status: "alive", LatencyMS: 10, ExitIP: "10.0.0.1"},
-		{UID: "n-ssr", Name: "EmbeddedUnsupported", Type: "ssr", Enabled: true, Status: "alive", LatencyMS: 15, ExitIP: "10.0.0.2"},
+		{UID: "n-naive", Name: "EmbeddedUnsupported", Type: "naive", Enabled: true, Status: "alive", LatencyMS: 15, ExitIP: "10.0.0.2"},
 		{UID: "n-unsup-reason", Name: "HasReason", Type: "vless", UnsupportedReason: "custom unsupported", Enabled: true, Status: "alive", LatencyMS: 12, ExitIP: "10.0.0.3"},
 		{UID: "n-dead", Name: "Dead", Type: "vless", Enabled: true, Status: "dead", LatencyMS: 20, ExitIP: "10.0.0.4"},
 		{UID: "n-slow", Name: "TooSlow", Type: "vless", Enabled: true, Status: "alive", LatencyMS: 250, ExitIP: "10.0.0.5"},
@@ -359,6 +437,36 @@ func TestBatchFilteringAndSorting(t *testing.T) {
 	}
 	if len(pools) != 0 {
 		t.Fatalf("expected PreviewPool not to create any pools, found %d", len(pools))
+	}
+}
+
+func TestBatchIncludesSSRAndSnellInEmbeddedMode(t *testing.T) {
+	st, subID := openTestStore(t)
+	seedNodes(t, st, subID, []model.Node{
+		{UID: "n-ssr", Name: "SSR-Node", Type: "ssr", Enabled: true, Status: "alive", LatencyMS: 20, ExitIP: "10.1.0.1"},
+		{UID: "n-snell", Name: "Snell-Node", Type: "snell", Enabled: true, Status: "alive", LatencyMS: 30, ExitIP: "10.1.0.2"},
+		{UID: "n-naive", Name: "Naive-Node", Type: "naive", Enabled: true, Status: "alive", LatencyMS: 10, ExitIP: "10.1.0.3"},
+	})
+
+	svc := NewService(st, nil, nil)
+	svc.SetPortCheck(func(string, int) bool { return true })
+
+	preview, err := svc.PreviewPool(model.ProxyPoolRequest{
+		Name:       "ssr-snell-batch",
+		Kind:       "batch",
+		SourceType: "all",
+		Protocol:   "socks",
+		StartPort:  22100,
+		AliveOnly:  true,
+	})
+	if err != nil {
+		t.Fatalf("PreviewPool failed: %v", err)
+	}
+	if preview.PlannedCount != 2 || len(preview.Bindings) != 2 {
+		t.Fatalf("expected 2 planned bindings (ssr + snell), got %d (%+v)", preview.PlannedCount, preview.Bindings)
+	}
+	if preview.Bindings[0].TargetRef != "n-ssr" || preview.Bindings[1].TargetRef != "n-snell" {
+		t.Fatalf("unexpected bindings order/targets: %+v", preview.Bindings)
 	}
 }
 

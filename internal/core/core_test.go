@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -11,6 +12,13 @@ import (
 	"time"
 
 	"sub2proxy/internal/model"
+	"sub2proxy/internal/parser"
+
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	sblog "github.com/sagernet/sing-box/log"
+	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 func TestGenerateConfig(t *testing.T) {
@@ -57,10 +65,10 @@ func TestGenerateConfig(t *testing.T) {
 		},
 		{
 			UID:     "u-ssr-6",
-			Name:    "Unsupported SSR",
+			Name:    "Supported SSR",
 			Type:    "ssr",
 			Enabled: true,
-			RawJSON: `{"type":"ssr","server":"198.51.100.6","server_port":443}`,
+			RawJSON: `{"type":"ssr","server":"198.51.100.6","server_port":8388,"cipher":"aes-256-cfb","password":"ssr-password","protocol":"auth_aes128_sha1","protocol-param":"1000:test","obfs":"http_simple","obfs-param":"cdn.example.com","udp":true}`,
 		},
 		{
 			UID:     "u-naive-7",
@@ -71,10 +79,10 @@ func TestGenerateConfig(t *testing.T) {
 		},
 		{
 			UID:     "u-snell-8",
-			Name:    "Unsupported Snell",
+			Name:    "Supported Snell",
 			Type:    "snell",
 			Enabled: true,
-			RawJSON: `{"type":"snell","server":"198.51.100.8","server_port":443}`,
+			RawJSON: `{"type":"snell","server":"198.51.100.8","server_port":443,"version":4,"psk":"snell-secret-psk","obfs-opts":{"mode":"http","host":"snell.example.com"}}`,
 		},
 		{
 			UID:     "u-mieru-9",
@@ -102,7 +110,7 @@ func TestGenerateConfig(t *testing.T) {
 				ToleranceMS:     80,
 				Enabled:         true,
 			},
-			MemberUIDs: []string{"u-socks-1", "u-ss-2", "u-ssr-6"},
+			MemberUIDs: []string{"u-socks-1", "u-ss-2", "u-ssr-6", "u-naive-7"},
 		},
 		{
 			Group: model.NodeGroup{
@@ -130,7 +138,7 @@ func TestGenerateConfig(t *testing.T) {
 				Type:    "urltest",
 				Enabled: true,
 			},
-			MemberUIDs: []string{"u-ssr-6", "u-disabled-5"},
+			MemberUIDs: []string{"u-naive-7", "u-disabled-5"},
 		},
 	}
 
@@ -168,7 +176,7 @@ func TestGenerateConfig(t *testing.T) {
 			Port:       20004,
 			Protocol:   "mixed",
 			TargetType: "node",
-			TargetRef:  "u-ssr-6", // skipped unsupported node
+			TargetRef:  "u-naive-7", // skipped unsupported node
 			Enabled:    true,
 		},
 	}
@@ -186,8 +194,8 @@ func TestGenerateConfig(t *testing.T) {
 		t.Fatalf("GenerateConfig failed: %v", err)
 	}
 
-	// Verify active nodes include unbound enabled node too, and skipped unsupported protocols.
-	for _, uid := range []string{"u-socks-1", "u-ss-2", "u-wg-3", "u-unbound-4"} {
+	// Verify active nodes include unbound enabled node, SSR, and Snell, while skipping unsupported protocols.
+	for _, uid := range []string{"u-socks-1", "u-ss-2", "u-wg-3", "u-unbound-4", "u-ssr-6", "u-snell-8"} {
 		if meta.ActiveNodeTags[uid] != OutboundTag(uid) {
 			t.Errorf("expected active tag for %s, got %q", uid, meta.ActiveNodeTags[uid])
 		}
@@ -195,7 +203,7 @@ func TestGenerateConfig(t *testing.T) {
 	if _, ok := meta.ActiveNodeTags["u-disabled-5"]; ok {
 		t.Errorf("disabled node should not be active")
 	}
-	for _, uid := range []string{"u-ssr-6", "u-naive-7", "u-snell-8", "u-mieru-9", "u-stls-10"} {
+	for _, uid := range []string{"u-naive-7", "u-mieru-9", "u-stls-10"} {
 		if _, ok := meta.SkippedNodes[uid]; !ok {
 			t.Errorf("expected unsupported node %s in SkippedNodes", uid)
 		}
@@ -239,10 +247,10 @@ func TestGenerateConfig(t *testing.T) {
 		t.Errorf("wireguard endpoint still contains stripped field 'name'")
 	}
 
-	// Check outbounds: direct + 3 non-wg nodes + 3 groups = 7.
+	// Check outbounds: direct + 5 non-wg nodes (socks, ss, trojan, ssr, snell) + 3 groups = 9.
 	outbounds := parsed["outbounds"].([]any)
-	if len(outbounds) != 7 {
-		t.Fatalf("expected 7 outbounds, got %d", len(outbounds))
+	if len(outbounds) != 9 {
+		t.Fatalf("expected 9 outbounds, got %d", len(outbounds))
 	}
 	byTag := make(map[string]map[string]any)
 	for _, item := range outbounds {
@@ -252,6 +260,22 @@ func TestGenerateConfig(t *testing.T) {
 
 	if _, ok := byTag["direct"]; !ok {
 		t.Errorf("missing direct outbound")
+	}
+	ssrNode := byTag["node-u-ssr-6"]
+	if ssrNode["type"] != "shadowsocksr" || ssrNode["method"] != "aes-256-cfb" || ssrNode["protocol_param"] != "1000:test" || ssrNode["obfs_param"] != "cdn.example.com" {
+		t.Errorf("unexpected normalized SSR outbound: %v", ssrNode)
+	}
+	for _, forbidden := range []string{"cipher", "protocol-param", "obfs-param", "udp"} {
+		if _, exists := ssrNode[forbidden]; exists {
+			t.Errorf("SSR outbound leaked legacy field %q: %v", forbidden, ssrNode)
+		}
+	}
+	snellNode := byTag["node-u-snell-8"]
+	if snellNode["type"] != "snell" || snellNode["version"] != float64(4) || snellNode["obfs_mode"] != "http" || snellNode["obfs_host"] != "snell.example.com" {
+		t.Errorf("unexpected normalized Snell outbound: %v", snellNode)
+	}
+	if _, exists := snellNode["obfs-opts"]; exists {
+		t.Errorf("Snell outbound leaked legacy obfs-opts: %v", snellNode)
 	}
 	ssNode := byTag["node-u-ss-2"]
 	if ssNode["detour"] != "node-u-socks-1" {
@@ -638,6 +662,254 @@ func TestRedactMessageAndConfigError(t *testing.T) {
 	if strings.Contains(redactedErr, "RawTrojanSecretValue") || strings.Contains(redactedErr, "ClashHexSecret999") {
 		t.Errorf("RedactConfigError leaked config secret: %s", redactedErr)
 	}
+}
+
+func TestEmbeddedSupportedProtocols(t *testing.T) {
+	supported := EmbeddedSupportedProtocols()
+
+	expectedSupported := []string{
+		"snell", "shadowsocksr", "vless", "vmess", "trojan", "shadowsocks",
+		"hysteria", "hysteria2", "tuic", "anytls", "wireguard", "ssh", "socks", "http",
+	}
+	for _, proto := range expectedSupported {
+		if !supported[proto] {
+			t.Errorf("expected EmbeddedSupportedProtocols() to include %q, got map: %v", proto, supported)
+		}
+		if !IsEmbeddedProtocolSupported(proto) {
+			t.Errorf("expected IsEmbeddedProtocolSupported(%q) == true", proto)
+		}
+		if reason := EmbeddedProtocolUnsupportedReason(proto); reason != "" {
+			t.Errorf("expected empty unsupported reason for %q, got %q", proto, reason)
+		}
+	}
+
+	// Aliases must resolve cleanly via NormalizeProtocolForCore.
+	for _, alias := range []string{"ssr", "ss", "hy2", "wg", "socks5", "socks4", "socks4a", "https"} {
+		if !IsEmbeddedProtocolSupported(alias) {
+			t.Errorf("expected alias %q to be supported in embedded mode", alias)
+		}
+		if reason := EmbeddedProtocolUnsupportedReason(alias); reason != "" {
+			t.Errorf("expected empty unsupported reason for alias %q, got %q", alias, reason)
+		}
+	}
+
+	// Unsupported / unbuilt / internal types must be excluded.
+	expectedExcluded := []string{"mieru", "naive", "shadowtls", "tor", "direct", "block", "selector", "urltest"}
+	for _, proto := range expectedExcluded {
+		if supported[proto] {
+			t.Errorf("expected EmbeddedSupportedProtocols() to exclude %q", proto)
+		}
+		if IsEmbeddedProtocolSupported(proto) {
+			t.Errorf("expected IsEmbeddedProtocolSupported(%q) == false", proto)
+		}
+		if reason := EmbeddedProtocolUnsupportedReason(proto); reason == "" {
+			t.Errorf("expected non-empty unsupported reason for %q", proto)
+		}
+	}
+}
+
+type customTestOutboundOptions struct {
+	Server     string `json:"server"`
+	ServerPort uint16 `json:"server_port"`
+	Token      string `json:"token,omitempty"`
+}
+
+type customTestOutbound struct {
+	outbound.Adapter
+}
+
+func (c *customTestOutbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	return nil, net.ErrClosed
+}
+
+func (c *customTestOutbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	return nil, net.ErrClosed
+}
+
+func TestRegisterCustomOutbound(t *testing.T) {
+	const customProto = "custom_test_proto"
+	t.Cleanup(func() {
+		RegisterCustomOutbound(customProto, nil)
+	})
+
+	if IsEmbeddedProtocolSupported(customProto) {
+		t.Fatalf("expected %q to be unsupported before registration", customProto)
+	}
+
+	var constructedToken string
+	RegisterCustomOutbound(customProto, func(registry *outbound.Registry) {
+		outbound.Register[customTestOutboundOptions](registry, customProto, func(ctx context.Context, router adapter.Router, logger sblog.ContextLogger, tag string, options customTestOutboundOptions) (adapter.Outbound, error) {
+			constructedToken = options.Token
+			return &customTestOutbound{
+				Adapter: outbound.NewAdapter(customProto, tag, []string{N.NetworkTCP, N.NetworkUDP}, nil),
+			}, nil
+		})
+	})
+
+	if !EmbeddedSupportedProtocols()[customProto] || !IsEmbeddedProtocolSupported(customProto) {
+		t.Fatalf("expected %q to be dynamically reported as supported after RegisterCustomOutbound", customProto)
+	}
+
+	cfgBytes, meta, err := GenerateConfig(ConfigInput{
+		Nodes: []model.Node{
+			{
+				UID:     "u-custom-1",
+				Name:    "Custom Proto Node",
+				Type:    customProto,
+				Enabled: true,
+				RawJSON: `{"type":"custom_test_proto","server":"198.51.100.42","server_port":9443,"token":"hello-dynamic-registry"}`,
+			},
+		},
+		Settings:     model.DefaultSettings(),
+		EmbeddedMode: true,
+	})
+	if err != nil {
+		t.Fatalf("GenerateConfig failed: %v", err)
+	}
+	if meta.ActiveNodeTags["u-custom-1"] != OutboundTag("u-custom-1") {
+		t.Fatalf("expected custom protocol node to be active, skipped=%v", meta.SkippedNodes)
+	}
+
+	eng := NewEmbeddedEngine(nil)
+	if err := eng.Validate(cfgBytes); err != nil {
+		t.Fatalf("embedded engine failed to validate custom registered outbound: %v\nconfig:\n%s", err, string(cfgBytes))
+	}
+	if constructedToken != "hello-dynamic-registry" {
+		t.Fatalf("expected custom outbound constructor to decode token %q, got %q", "hello-dynamic-registry", constructedToken)
+	}
+
+	// Unregister and verify dynamic removal.
+	RegisterCustomOutbound(customProto, nil)
+	if IsEmbeddedProtocolSupported(customProto) {
+		t.Fatalf("expected %q to be unsupported after unregistration", customProto)
+	}
+}
+
+func TestEmbeddedStartWithParsedSSRAndSnell(t *testing.T) {
+	// 1. Parse a real ssr:// URI (includes obfsparam, protoparam, group, udp:true).
+	ssrPass := base64.RawURLEncoding.EncodeToString([]byte("ssr-secret-pw"))
+	ssrRemarks := base64.RawURLEncoding.EncodeToString([]byte("SSR-Parsed-URI"))
+	ssrObfsParam := base64.RawURLEncoding.EncodeToString([]byte("cdn.example.com"))
+	ssrProtoParam := base64.RawURLEncoding.EncodeToString([]byte("1000:user"))
+	ssrGroup := base64.RawURLEncoding.EncodeToString([]byte("SubGroup"))
+	ssrPayload := fmt.Sprintf("198.51.100.50:8388:auth_aes128_sha1:aes-256-cfb:http_simple:%s/?remarks=%s&obfsparam=%s&protoparam=%s&group=%s",
+		ssrPass, ssrRemarks, ssrObfsParam, ssrProtoParam, ssrGroup)
+	ssrURI := "ssr://" + base64.RawURLEncoding.EncodeToString([]byte(ssrPayload))
+
+	parsedSSR, err := parser.ParseProxyURI(ssrURI)
+	if err != nil {
+		t.Fatalf("ParseProxyURI(ssr) failed: %v", err)
+	}
+	if parsedSSR.UnsupportedReason != "" {
+		t.Fatalf("unexpected SSR unsupported reason: %q", parsedSSR.UnsupportedReason)
+	}
+
+	// 2. Parse a real snell:// v4 URI with obfs + reuse.
+	parsedSnellV4, err := parser.ParseProxyURI("snell://snell-v4-psk@198.51.100.51:440?version=4&obfs=http&obfs-host=snell.example.com&reuse=true#Snell-v4-URI")
+	if err != nil {
+		t.Fatalf("ParseProxyURI(snell v4) failed: %v", err)
+	}
+	if parsedSnellV4.UnsupportedReason != "" {
+		t.Fatalf("unexpected Snell v4 unsupported reason: %q", parsedSnellV4.UnsupportedReason)
+	}
+
+	// 3. Parse a real snell:// v6 URI.
+	parsedSnellV6, err := parser.ParseProxyURI("snell://snell-v6-long-psk-12345@198.51.100.52:441?version=6&mode=unshaped#Snell-v6-URI")
+	if err != nil {
+		t.Fatalf("ParseProxyURI(snell v6) failed: %v", err)
+	}
+	if parsedSnellV6.UnsupportedReason != "" {
+		t.Fatalf("unexpected Snell v6 unsupported reason: %q", parsedSnellV6.UnsupportedReason)
+	}
+
+	// 4. Parse a Clash YAML subscription containing both SSR (udp:false) and Snell (obfs-opts).
+	clashYAML := []byte(`proxies:
+  - name: Clash-Snell-v4
+    type: snell
+    server: 198.51.100.53
+    port: 442
+    psk: clash-snell-psk
+    version: 4
+    obfs-opts:
+      mode: tls
+      host: tls.example.com
+  - name: Clash-SSR-TCP
+    type: ssr
+    server: 198.51.100.54
+    port: 8389
+    cipher: chacha20-ietf
+    password: clash-ssr-pass
+    protocol: origin
+    obfs: plain
+    udp: false
+`)
+	clashNodes, err := parser.ParseSubscriptionNodes(clashYAML)
+	if err != nil {
+		t.Fatalf("ParseSubscriptionNodes(clash) failed: %v", err)
+	}
+	if len(clashNodes) != 2 {
+		t.Fatalf("expected 2 Clash nodes, got %d", len(clashNodes))
+	}
+
+	allParsed := []model.ParsedNode{*parsedSSR, *parsedSnellV4, *parsedSnellV6, clashNodes[0], clashNodes[1]}
+	nodes := make([]model.Node, 0, len(allParsed))
+	for _, pn := range allParsed {
+		nodes = append(nodes, model.Node{
+			UID:               pn.UID,
+			Name:              pn.Name,
+			Type:              pn.Type,
+			Server:            pn.Server,
+			ServerPort:        pn.ServerPort,
+			RawJSON:           pn.RawJSON,
+			UnsupportedReason: pn.UnsupportedReason,
+			Enabled:           true,
+		})
+	}
+
+	ssrPort := mustFreePort(t)
+	snellPort := mustFreePort(t)
+	clashSnellPort := mustFreePort(t)
+
+	cfgBytes, meta, err := GenerateConfig(ConfigInput{
+		Nodes: nodes,
+		Bindings: []model.PortBinding{
+			{ID: 1, Port: ssrPort, Protocol: "mixed", Listen: "127.0.0.1", TargetType: "node", TargetRef: parsedSSR.UID, Enabled: true},
+			{ID: 2, Port: snellPort, Protocol: "mixed", Listen: "127.0.0.1", TargetType: "node", TargetRef: parsedSnellV4.UID, Enabled: true},
+			{ID: 3, Port: clashSnellPort, Protocol: "mixed", Listen: "127.0.0.1", TargetType: "node", TargetRef: clashNodes[0].UID, Enabled: true},
+		},
+		Settings:     model.DefaultSettings(),
+		EmbeddedMode: true,
+	})
+	if err != nil {
+		t.Fatalf("GenerateConfig failed: %v", err)
+	}
+	if len(meta.SkippedNodes) != 0 {
+		t.Fatalf("expected zero skipped nodes, got: %v", meta.SkippedNodes)
+	}
+	if len(meta.ActiveNodeTags) != len(nodes) {
+		t.Fatalf("expected %d active nodes, got %d", len(nodes), len(meta.ActiveNodeTags))
+	}
+
+	eng := NewEmbeddedEngine(nil)
+	if err := eng.Validate(cfgBytes); err != nil {
+		t.Fatalf("embedded engine Validate failed for parsed SSR+Snell config: %v\nconfig:\n%s", err, string(cfgBytes))
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := eng.Start(ctx, cfgBytes); err != nil {
+		t.Fatalf("embedded engine Start failed for parsed SSR+Snell config: %v\nconfig:\n%s", err, string(cfgBytes))
+	}
+	defer func() {
+		_ = eng.Stop()
+	}()
+
+	if !eng.IsRunning() {
+		t.Fatalf("expected embedded engine to be running")
+	}
+	assertPortListening(t, fmt.Sprintf("127.0.0.1:%d", ssrPort))
+	assertPortListening(t, fmt.Sprintf("127.0.0.1:%d", snellPort))
+	assertPortListening(t, fmt.Sprintf("127.0.0.1:%d", clashSnellPort))
 }
 
 func mustFreePort(t *testing.T) int {

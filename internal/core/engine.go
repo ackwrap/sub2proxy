@@ -1,11 +1,13 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // LogCallback receives redacted log lines emitted by the active sing-box core.
@@ -52,24 +54,6 @@ func (m *Manager) SetLogCallback(cb LogCallback) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.logCB = cb
-}
-
-// SetEngine swaps the underlying engine. If an existing engine is running, it is stopped first.
-func (m *Manager) SetEngine(engine Engine) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if m.engine != nil && m.engine.IsRunning() {
-		if err := m.engine.Stop(); err != nil {
-			return err
-		}
-	}
-	m.engine = engine
-	m.activeConfig.Store(nil)
-	m.clashClient = nil
-	m.clashAddr = ""
-	m.clashSecret = ""
-	return nil
 }
 
 // Validate pre-validates configJSON against the underlying engine without modifying running state.
@@ -120,48 +104,92 @@ func (m *Manager) Start(ctx context.Context, configJSON []byte) error {
 // If applying the new config fails after stopping the previous instance, Manager
 // attempts to restore the previous config so service interruption is minimized.
 func (m *Manager) Reload(ctx context.Context, configJSON []byte) error {
+	return m.ApplyConfig(ctx, configJSON, nil, nil)
+}
+
+// ApplyConfig validates a candidate before disrupting the running core. If
+// replacement is provided it is swapped in only on success. commit runs after
+// startup and may reject the change, in which case the old core is restored.
+func (m *Manager) ApplyConfig(ctx context.Context, configJSON []byte, replacement Engine, commit func() error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.engine == nil {
+	previous := m.engine
+	next := previous
+	if replacement != nil {
+		next = replacement
+	}
+	if next == nil {
 		return errors.New("core engine not configured")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	prevCfg := m.loadActiveConfig()
+	wasRunning := previous != nil && previous.IsRunning()
+	if replacement == nil && wasRunning && bytes.Equal(prevCfg, configJSON) {
+		if commit != nil {
+			if err := commit(); err != nil {
+				return err
+			}
+		}
+		m.lastError = ""
+		return nil
 	}
 
 	// Pre-validate before disrupting the active instance.
-	if err := m.engine.Validate(configJSON); err != nil {
+	if err := next.Validate(configJSON); err != nil {
 		redacted := RedactConfigError(err.Error(), configJSON)
 		m.lastError = redacted
 		m.emitLog("error", "reload validation failed (keeping current instance): "+redacted)
 		return fmt.Errorf("validate config: %s", redacted)
 	}
 
-	prevCfg := m.loadActiveConfig()
-	wasRunning := m.engine.IsRunning()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	var err error
 	if wasRunning {
-		err = m.engine.Reload(ctx, configJSON)
-	} else {
-		err = m.engine.Start(ctx, configJSON)
+		err = previous.Stop()
+	}
+	if err == nil {
+		err = next.Start(ctx, configJSON)
+	}
+	if err == nil && ctx.Err() != nil {
+		err = errors.Join(ctx.Err(), next.Stop())
+	}
+	if err == nil && commit != nil {
+		if commitErr := commit(); commitErr != nil {
+			err = errors.Join(commitErr, next.Stop())
+		}
 	}
 	if err != nil {
 		redacted := RedactConfigError(err.Error(), configJSON)
-		m.lastError = redacted
 		m.emitLog("error", "core reload failed: "+redacted)
 
-		// Best-effort rollback if reload stopped the old instance and failed to start the new one.
-		if wasRunning && !m.engine.IsRunning() && len(prevCfg) > 0 {
+		if wasRunning && !previous.IsRunning() && len(prevCfg) > 0 {
 			m.emitLog("warn", "attempting rollback to previous working core config")
-			if rbErr := m.engine.Start(context.Background(), prevCfg); rbErr == nil {
-				m.refreshClashClientLocked()
+			rbCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			rbErr := previous.Start(rbCtx, prevCfg)
+			cancel()
+			if rbErr == nil {
 				m.emitLog("info", "rolled back to previous working core config")
 			} else {
-				m.emitLog("error", "rollback failed: "+RedactConfigError(rbErr.Error(), prevCfg))
+				message := "core rollback failed: " + RedactConfigError(rbErr.Error(), prevCfg)
+				redacted += "; " + message
+				m.emitLog("error", message)
 			}
 		}
+		m.lastError = redacted
+		m.refreshClashClientLocked()
 		return fmt.Errorf("reload core: %s", redacted)
 	}
 
+	m.engine = next
 	m.storeActiveConfig(configJSON)
 	m.lastError = ""
 	m.refreshClashClientLocked()

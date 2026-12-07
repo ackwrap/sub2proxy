@@ -496,6 +496,43 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.reloadCmd(reloadStatus|reloadExportTargets),
 		)
 
+	case regionalLaunchFinishedMsg:
+		m.progress.Active = false
+		if msg.err != nil {
+			if m.formModal != nil && m.formModal.ID == "pool.start_regions" {
+				m.formModal.ErrorMsg = msg.err.Error()
+			}
+			return m, tea.Batch(
+				m.setToast(components.ToastError, m.tr("Start regional proxies failed: ", "按地区启动代理失败: ")+msg.err.Error()),
+				m.reloadCmd(reloadStatus|reloadSubs|reloadGroups|reloadNodes|reloadPools|reloadBindings),
+			)
+		}
+		m.formModal = nil
+		m.activeTab = TabProxies
+		proto := nonEmpty(msg.protocol, "mixed")
+		var note string
+		level := components.ToastSuccess
+		if msg.res != nil {
+			note = m.trf(
+				"Regional %s ready: %d group(s) matched, %d pool(s) created / %d updated, %d active %s port(s)",
+				"按地区 %s 代理已就绪: 匹配 %d 个分组，新建 %d / 更新 %d 个代理池，共 %d 个活跃 %s 端口",
+				proto, msg.res.GroupsMatched, msg.res.PoolsCreated, msg.res.PoolsUpdated, msg.res.TotalBindings, proto,
+			)
+			if msg.res.ExportedPath != "" {
+				note += m.trf(" | CSV: %s", " | 已导出 CSV: %s", msg.res.ExportedPath)
+			}
+			if len(msg.res.Warnings) > 0 {
+				level = components.ToastWarn
+				note += m.trf(" | %d warning(s): %s", " | %d 项警告：%s", len(msg.res.Warnings), msg.res.Warnings[0])
+			}
+		} else {
+			note = m.tr("Regional proxies started", "按地区代理已启动")
+		}
+		return m, tea.Batch(
+			m.setToast(level, note),
+			m.reloadCmd(reloadStatus|reloadSubs|reloadGroups|reloadNodes|reloadPools|reloadBindings),
+		)
+
 	case stopDaemonDoneMsg:
 		m.quitting = true
 		m.Close()
@@ -836,13 +873,13 @@ func (m *AppModel) renderFooter(w int) string {
 	switch m.activeTab {
 	case TabSubs:
 		hints = m.tr(
-			"[a]Add [e]Edit [m]Import [f]Filter [u/U]Sync/All [Space]Toggle [h]History [d]Del",
-			"[a]添加 [e]编辑 [m]导入 [f]过滤 [u/U]同步/全部 [Space]启停 [h]历史 [d]删除",
+			"[S]Start Regions [a]Add [e]Edit [m]Import [f]Filter [u/U]Sync/All [Space]Toggle [h]History [d]Del",
+			"[S]按地区启动 [a]添加 [e]编辑 [m]导入 [f]过滤 [u/U]同步/全部 [Space]启停 [h]历史 [d]删除",
 		)
 	case TabGroups:
 		hints = m.tr(
-			"[A]AutoGroup [a]Add [e]Edit [g]Gateway [b]BatchPool [t]Test [Enter]Nodes [d]Del",
-			"[A]一键分组 [a]新建 [e]编辑 [g]网关 [b]批量池 [t]测速 [Enter]看节点 [d]删除",
+			"[S]Start Regions [A]AutoGroup [a]Add [e]Edit [g]Gateway [b]BatchPool [t]Test [Enter]Nodes [d]Del",
+			"[S]按地区启动 [A]一键分组 [a]新建 [e]编辑 [g]网关 [b]批量池 [t]测速 [Enter]看节点 [d]删除",
 		)
 	case TabNodes:
 		hints = m.tr(
@@ -851,8 +888,8 @@ func (m *AppModel) renderFooter(w int) string {
 		)
 	case TabProxies:
 		hints = m.tr(
-			"[w]Pane [f]Scope [b]Batch [g]Gateway [a]Pin [e]Edit [R]Rebuild [v]Verify [i]IP [x]Export [c]Copy [s]Auth [d]Del",
-			"[w]切窗 [f]范围 [b]批量池 [g]网关 [a]固定端口 [e]编辑 [R]重建 [v]验证 [i]出口 [x]导出 [c]复制 [s]密码 [d]删除",
+			"[S]Start Regions [w]Pane [f]Scope [b]Batch [g]Gateway [a]Pin [e]Edit [R]Rebuild [v]Verify [x]Export [c]Copy [s]Auth [d]Del",
+			"[S]按地区启动 [w]切窗 [f]范围 [b]批量池 [g]网关 [a]固定端口 [e]编辑 [R]重建 [v]验证 [x]导出 [c]复制 [s]密码 [d]删除",
 		)
 	case TabSystem:
 		switch m.systemSubTab {
@@ -1184,6 +1221,7 @@ func (m *AppModel) openHelpModal() {
 			"  F5                               强制刷新全部视图数据",
 			"",
 			styleCyan.Render("[1] 订阅管理"),
+			"  S                                一键按地区启动混合代理（自动过滤垃圾节点、地区建组并启动端口）",
 			"  a / e                            添加 / 编辑订阅（URL/本地文件、UA 预设、定时同步、正则过滤）",
 			"  m                                手动粘贴 / 本地文件导入（多行 URI / Base64 / Clash YAML）",
 			"  f                                过滤预览弹窗（实时预览正则匹配与排除结果并保存）",
@@ -1191,6 +1229,7 @@ func (m *AppModel) openHelpModal() {
 			"  Space / h / d                    启用/禁用订阅 / 查看同步历史 / 删除订阅",
 			"",
 			styleCyan.Render("[2] 节点分组"),
+			"  S                                一键按地区启动混合代理（按地区启动网关或批量端口池）",
 			"  A                                一键智能分组向导（30+ 全球地区，支持 F2 预演）",
 			"  a / e                            新建 / 编辑自定义四维过滤分组（支持 F2 实时预览节点）",
 			"  g / b                            从选中分组创建网关端口 / 批量代理池向导",
@@ -1205,6 +1244,7 @@ func (m *AppModel) openHelpModal() {
 			"  r / * / x / d                    重命名 / 收藏星标 / 启用或禁用 / 删除节点",
 			"",
 			styleCyan.Render("[4] 代理池与导出中心（支持多池共存）"),
+			"  S                                一键按地区启动混合代理向导（gateway / batch 模式）",
 			"  w / h / l                        在代理池列表与端口绑定列表之间切换焦点",
 			"  f                                切换端口绑定显示范围（全部代理池 vs 仅当前选中池）",
 			"  b / g / a                        批量代理池向导（F2 预览）/ 分组网关 / 固定单端口（自动避让冲突端口）",
@@ -1230,6 +1270,7 @@ func (m *AppModel) openHelpModal() {
 			"  F5                               Force refresh all views",
 			"",
 			styleCyan.Render("[1] SUBSCRIPTIONS"),
+			"  S                                Start Regional Mixed Proxies wizard (filter junk, group & launch)",
 			"  a / e                            Add / Edit subscription (URL/File, UA presets, Cron, Regex)",
 			"  m                                Manual / Local File import (paste multi-line URIs/Base64)",
 			"  f                                Filter Preview modal (live regex match preview & save)",
@@ -1237,6 +1278,7 @@ func (m *AppModel) openHelpModal() {
 			"  Space / h / d                    Toggle enabled / View sync history / Delete",
 			"",
 			styleCyan.Render("[2] NODE GROUPS"),
+			"  S                                Start Regional Mixed Proxies wizard (gateway or batch mode)",
 			"  A                                AutoGroup Wizard (30+ global regions with dry-run preview)",
 			"  a / e                            Create / Edit custom 4D-filter group (with live node preview)",
 			"  g / b                            Create Group Gateway / Batch Pool Wizard from selected group",
@@ -1251,6 +1293,7 @@ func (m *AppModel) openHelpModal() {
 			"  r / * / x / d                    Rename / Toggle favorite / Toggle enabled / Delete",
 			"",
 			styleCyan.Render("[4] PROXIES & EXPORT CENTER (MULTI-POOL)"),
+			"  S                                Start Regional Mixed Proxies wizard (gateway / batch)",
 			"  w / h / l                        Switch focus between Pools pane and Port Bindings pane",
 			"  f                                Toggle Port Bindings scope (All Pools vs Selected Pool Only)",
 			"  b / g / a                        Batch Pool Wizard (live preview) / Group Gateway / Pinned Port",
@@ -1283,6 +1326,13 @@ func (m *AppModel) openCommandPalette() {
 			Hint:     m.tr("Toggle English / Chinese immediately", "立即切换英文 / 中文界面"),
 			Shortcut: "5 -> Enter",
 		},
+		{
+			ID:       "pools.start_regions",
+			Category: m.tr("Proxies", "代理池"),
+			Title:    m.tr("Start Regional Mixed Proxies (Auto-Group & Launch)", "一键按地区分组并启动混合代理"),
+			Hint:     m.tr("Filter junk, auto-group regions & start local mixed ports", "自动过滤垃圾节点、按地区分组并启动本地混合端口"),
+			Shortcut: "1/2/4 -> S",
+		},
 		{ID: "sub.add", Category: m.tr("Subs", "订阅"), Title: m.tr("Add Subscription", "添加订阅"), Hint: m.tr("Create HTTP or file subscription", "添加远程 HTTP 或本地文件订阅"), Shortcut: "1 -> a"},
 		{ID: "sub.import", Category: m.tr("Subs", "订阅"), Title: m.tr("Import Manual / File Nodes", "手动 / 文件导入节点"), Hint: m.tr("Paste URIs/Base64 or import local file", "粘贴节点链接/Base64 或导入本地文件"), Shortcut: "1 -> m"},
 		{ID: "sub.sync_all", Category: m.tr("Subs", "订阅"), Title: m.tr("Sync All Subscriptions", "同步全部订阅"), Hint: m.tr("Fetch & update all enabled subscriptions", "拉取并更新所有已启用的订阅"), Shortcut: "1 -> U"},
@@ -1311,6 +1361,16 @@ func (m *AppModel) executeCommand(cmdID string) (tea.Model, tea.Cmd) {
 	switch cmdID {
 	case "system.toggle_language":
 		return m, m.toggleLanguageCmd()
+	case "pools.start_regions":
+		var subID int64
+		syncFirst := false
+		if m.activeTab == TabSubs {
+			syncFirst = true
+			if sub := m.selectedSub(); sub != nil {
+				subID = sub.ID
+			}
+		}
+		m.openStartRegionalProxiesModal(subID, syncFirst)
 	case "sub.add":
 		m.activeTab = TabSubs
 		m.openAddSubModal()
@@ -1481,6 +1541,8 @@ func (m *AppModel) handleFormSubmit(fm *components.FormModal) (tea.Model, tea.Cm
 		return m.applyNodeFilterForm(fm)
 	case "node.rename":
 		return m, m.submitNodeRenameCmd(fm)
+	case "pool.start_regions":
+		return m, m.submitStartRegionalProxiesCmd(fm)
 	case "pool.batch":
 		return m, m.submitBatchPoolCmd(fm)
 	case "pool.gateway":

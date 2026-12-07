@@ -336,13 +336,13 @@ func TestFullPipelineE2E(t *testing.T) {
 		t.Fatalf("expected 2 nodes stored in SQLite, got %d", len(nodes))
 	}
 
-	// Step 2: Run AutoGroup -> verify regional groups created.
+	// Step 2: Run AutoGroup -> verify regional groups exist (AutoGroupOnSync may already have created them).
 	agRes, err := client.AutoGroup(model.AutoGroupRequest{})
 	if err != nil {
 		t.Fatalf("AutoGroup: %v", err)
 	}
-	if agRes.Created < 4 {
-		t.Fatalf("expected >=4 auto groups created, got %d", agRes.Created)
+	if agRes.Created+agRes.Skipped < 4 {
+		t.Fatalf("expected >=4 auto groups, got %+v", agRes)
 	}
 	groups, err := client.ListGroups()
 	if err != nil {
@@ -1265,4 +1265,263 @@ func TestMultipleSimultaneousMixedPoolsE2E(t *testing.T) {
 		t.Fatalf("d2.Stop: %v", err)
 	}
 	d2Stopped = true
+}
+
+func TestJunkFilterAutoGroupAndStartRegionalMixedE2E(t *testing.T) {
+	// 1. Synthetic local HTTP target server (NO external internet calls).
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/geoip" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ip":"192.0.2.10","country_code":"JP","asn":"AS64500"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("SUB2PROXY-E2E-OK"))
+	}))
+	defer targetSrv.Close()
+
+	// 2. Two local RFC 1928 SOCKS5 servers acting as synthetic JP & US upstreams.
+	jpUpstream := startMiniSocks5Server(t)
+	usUpstream := startMiniSocks5Server(t)
+
+	// 3. Mock subscription containing airport junk notice nodes + real JP and US nodes.
+	clashYAML := fmt.Sprintf(`proxies:
+  - name: "剩余流量：500GB"
+    type: socks5
+    server: 127.0.0.1
+    port: 1
+    udp: false
+  - name: "套餐到期：2027-01-01"
+    type: socks5
+    server: 127.0.0.1
+    port: 2
+    udp: false
+  - name: "防失联官网"
+    type: socks5
+    server: 127.0.0.1
+    port: 3
+    udp: false
+  - name: "🇯🇵 JP Tokyo 01"
+    type: socks5
+    server: 127.0.0.1
+    port: %d
+    udp: false
+  - name: "🇺🇸 US West 01"
+    type: socks5
+    server: 127.0.0.1
+    port: %d
+    udp: false
+`, jpUpstream.Port(), usUpstream.Port())
+
+	subSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+		_, _ = w.Write([]byte(clashYAML))
+	}))
+	defer subSrv.Close()
+
+	// 4. Start real Daemon on isolated TempDir.
+	dataDir := t.TempDir()
+	p, err := paths.Resolve(dataDir)
+	if err != nil {
+		t.Fatalf("paths.Resolve: %v", err)
+	}
+
+	d, err := daemon.New(daemon.Options{
+		DataDir:     dataDir,
+		ControlAddr: "127.0.0.1:0",
+		Version:     "e2e-regional-1.0.0",
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer func() { _ = d.Stop() }()
+
+	client, _, err := control.DiscoverClient(p)
+	if err != nil {
+		t.Fatalf("DiscoverClient: %v", err)
+	}
+
+	// Disable BypassLAN so loopback target traffic traverses the local upstream SOCKS5 nodes.
+	settings, err := client.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	if !settings.BuiltinJunkFilter || !settings.AutoGroupOnSync {
+		t.Fatalf("expected BuiltinJunkFilter and AutoGroupOnSync to default to true, got %+v", settings)
+	}
+	settings.BypassLAN = false
+	settings.ProbeTestURL = targetSrv.URL + "/test"
+	settings.ExitIPURL = targetSrv.URL + "/geoip"
+	if _, err := client.SaveSettings(settings); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+
+	// 5. Add subscription (do not manually sync yet) and call StartRegionalProxies with SyncFirst=true.
+	enabled := true
+	sub, err := client.CreateSubscription(model.SubscriptionRequest{
+		Name:       "regional-sub",
+		URL:        subSrv.URL,
+		SourceType: "http",
+		SyncMode:   "off",
+		Enabled:    &enabled,
+	})
+	if err != nil {
+		t.Fatalf("CreateSubscription: %v", err)
+	}
+
+	startPort := pickFreeStartPort(t, 12)
+	csvPath := filepath.Join(t.TempDir(), "regional-mixed.csv")
+	launchReq := model.RegionalLaunchRequest{
+		SubscriptionID: sub.ID,
+		SyncFirst:      true,
+		Mode:           "gateway",
+		Protocol:       "mixed",
+		Listen:         "127.0.0.1",
+		StartPort:      startPort,
+		IncludeGlobal:  true,
+		AliveOnly:      true,
+		ExportCSVPath:  csvPath,
+		ProbeExitIP:    true,
+	}
+
+	res, err := client.StartRegionalProxies(context.Background(), launchReq)
+	if err != nil {
+		t.Fatalf("StartRegionalProxies (first run): %v", err)
+	}
+
+	// 6. Verify junk nodes were automatically stripped (only 2 real nodes in DB).
+	nodes, err := client.ListNodes(model.NodeFilter{})
+	if err != nil {
+		t.Fatalf("ListNodes: %v", err)
+	}
+	if len(nodes) != 2 {
+		t.Fatalf("expected only 2 real nodes after built-in junk filtering, got %d: %+v", len(nodes), nodes)
+	}
+
+	// 7. Verify regional groups (日本节点, 美国节点, 自动选择) and 3 concurrent mixed gateway ports.
+	if res.SyncedSubscriptions != 1 {
+		t.Fatalf("SyncedSubscriptions = %d, want 1", res.SyncedSubscriptions)
+	}
+	if res.GroupsCreated < 3 {
+		t.Fatalf("GroupsCreated = %d, want >= 3", res.GroupsCreated)
+	}
+	if res.GroupsMatched != 3 {
+		t.Fatalf("GroupsMatched = %d, want 3 (日本节点, 美国节点, 自动选择)", res.GroupsMatched)
+	}
+	if res.PoolsCreated != 3 || res.PoolsUpdated != 0 {
+		t.Fatalf("unexpected pool counts: created=%d updated=%d (want 3/0)", res.PoolsCreated, res.PoolsUpdated)
+	}
+	if res.TotalBindings != 3 || len(res.Bindings) != 3 {
+		t.Fatalf("expected 3 active mixed bindings, got total=%d len=%d", res.TotalBindings, len(res.Bindings))
+	}
+	if res.ExitIPProbe == nil || res.ExitIPProbe.Succeeded != 3 {
+		t.Fatalf("expected a successful exit IP probe for each regional gateway: %+v", res.ExitIPProbe)
+	}
+
+	groups, err := client.ListGroups()
+	if err != nil {
+		t.Fatalf("ListGroups: %v", err)
+	}
+	groupNames := make(map[string]bool, len(groups))
+	for _, g := range groups {
+		groupNames[g.Name] = true
+	}
+	for _, wantGroup := range []string{"日本节点", "美国节点", "自动选择"} {
+		scopedName := fmt.Sprintf("%s（订阅 #%d）", wantGroup, sub.ID)
+		if !groupNames[scopedName] {
+			t.Fatalf("expected group %q to be created; got %+v", scopedName, groupNames)
+		}
+	}
+
+	portsByPool := make(map[string]int, 3)
+	seenPorts := make(map[int]bool, 3)
+	for _, b := range res.Bindings {
+		if b.Protocol != "mixed" {
+			t.Fatalf("binding %q protocol = %q, want mixed", b.PoolName, b.Protocol)
+		}
+		if !b.Enabled {
+			t.Fatalf("expected binding %q port %d to be enabled", b.PoolName, b.Port)
+		}
+		if b.ExitIP != "192.0.2.10" {
+			t.Fatalf("expected the gateway's exit IP on its binding, got %q", b.ExitIP)
+		}
+		if seenPorts[b.Port] {
+			t.Fatalf("duplicate regional port %d", b.Port)
+		}
+		seenPorts[b.Port] = true
+		portsByPool[b.PoolName] = b.Port
+	}
+
+	// 8. Verify REAL concurrent HTTP AND SOCKS5 traffic passes through every regional mixed port.
+	assertConcurrentMixedTraffic(t, res.Bindings, targetSrv.URL+"/test")
+	if jpUpstream.HandledCount() < 2 {
+		t.Fatalf("expected jpUpstream to handle >= 2 requests (HTTP+SOCKS5), got %d", jpUpstream.HandledCount())
+	}
+	if usUpstream.HandledCount() < 2 {
+		t.Fatalf("expected usUpstream to handle >= 2 requests (HTTP+SOCKS5), got %d", usUpstream.HandledCount())
+	}
+
+	// 9. Verify CSV file was exported with UTF-8 BOM and 3 data rows.
+	if res.ExportedPath != csvPath {
+		t.Fatalf("ExportedPath = %q, want %q", res.ExportedPath, csvPath)
+	}
+	rawCSV, err := os.ReadFile(csvPath)
+	if err != nil {
+		t.Fatalf("read exported regional CSV: %v", err)
+	}
+	if !bytes.HasPrefix(rawCSV, []byte{0xEF, 0xBB, 0xBF}) {
+		t.Fatalf("expected UTF-8 BOM prefix on exported regional CSV")
+	}
+	csvRows, err := csv.NewReader(bytes.NewReader(bytes.TrimPrefix(rawCSV, []byte{0xEF, 0xBB, 0xBF}))).ReadAll()
+	if err != nil {
+		t.Fatalf("parse regional CSV: %v", err)
+	}
+	if len(csvRows) != 4 { // 1 header + 3 regional gateways
+		t.Fatalf("expected 4 CSV lines (header + 3 gateways), got %d", len(csvRows))
+	}
+	if !bytes.Contains(rawCSV, []byte("192.0.2.10")) {
+		t.Fatal("regional CSV omitted the gateway exit IP")
+	}
+
+	// 10. Verify idempotency: re-running StartRegionalProxies updates existing 3 pools with 0 new pools and sticky ports.
+	res2, err := client.StartRegionalProxies(context.Background(), launchReq)
+	if err != nil {
+		t.Fatalf("StartRegionalProxies (second run): %v", err)
+	}
+	if res2.PoolsCreated != 0 || res2.PoolsUpdated != 3 {
+		t.Fatalf("expected idempotent re-run PoolsCreated=0 PoolsUpdated=3, got created=%d updated=%d",
+			res2.PoolsCreated, res2.PoolsUpdated)
+	}
+	if res2.TotalBindings != 3 || len(res2.Bindings) != 3 {
+		t.Fatalf("expected 3 bindings on idempotent re-run, got total=%d len=%d", res2.TotalBindings, len(res2.Bindings))
+	}
+	for _, b := range res2.Bindings {
+		if prevPort, ok := portsByPool[b.PoolName]; !ok || prevPort != b.Port {
+			t.Fatalf("regional pool %q port changed on idempotent re-run: before=%d after=%d", b.PoolName, prevPort, b.Port)
+		}
+	}
+
+	batch, err := client.StartRegionalProxies(context.Background(), model.RegionalLaunchRequest{
+		SubscriptionID: sub.ID, Mode: "batch", Protocol: "dual", StartPort: startPort + 3,
+		ProbeExitIP: true, ExportCSVPath: filepath.Join(t.TempDir(), "regional-dual.csv"),
+	})
+	if err != nil {
+		t.Fatalf("launch dual regional batch: %v", err)
+	}
+	if batch.TotalBindings != 4 || batch.Export == nil || batch.Export.RowCount != 4 ||
+		batch.ExitIPProbe == nil || batch.ExitIPProbe.Succeeded != 4 || batch.ExitIPProbe.Total != 4 {
+		t.Fatalf("dual launch must probe and export the same four active ports: %+v", batch)
+	}
+	probed := make(map[string]bool, 4)
+	for _, result := range batch.ExitIPProbe.Results {
+		probed[result.Target] = true
+	}
+	for _, b := range batch.Bindings {
+		if !probed[strconv.FormatInt(b.ID, 10)] || b.ExitIP != "192.0.2.10" || seenPorts[b.Port] {
+			t.Fatalf("batch included a gateway or failed to probe binding %d (port %d): %+v", b.ID, b.Port, batch.ExitIPProbe)
+		}
+	}
 }

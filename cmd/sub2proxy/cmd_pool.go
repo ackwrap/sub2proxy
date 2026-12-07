@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -23,6 +24,7 @@ func newPoolCmd(a *cliContext) *cobra.Command {
 		newPoolCreateBatchCmd(a),
 		newPoolCreateGatewayCmd(a),
 		newPoolCreatePinCmd(a),
+		newPoolStartRegionsCmd(a),
 		newPoolRebuildCmd(a),
 		newPoolDeleteCmd(a),
 	)
@@ -457,5 +459,121 @@ func newPoolDeleteCmd(a *cliContext) *cobra.Command {
 	}
 
 	cmd.Flags().Int64Var(&poolID, "id", 0, "Pool ID to delete (required)")
+	return cmd
+}
+
+func newPoolStartRegionsCmd(a *cliContext) *cobra.Command {
+	var (
+		subID         int64
+		syncFirst     bool
+		mode          string
+		protocol      string
+		listen        string
+		startPort     int
+		includeGlobal bool
+		aliveOnly     bool
+		maxPerRegion  int
+		authMode      string
+		authUser      string
+		authPass      string
+		syncMode      string
+		exportCSV     string
+	)
+
+	cmd := &cobra.Command{
+		Use:   "start-regions",
+		Short: "Auto-group nodes by region and launch regional local proxy gateways or batch pools",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, _, _, err := a.connectClient()
+			if err != nil {
+				return err
+			}
+
+			absCSV := ""
+			if strings.TrimSpace(exportCSV) != "" {
+				absCSV, err = filepath.Abs(strings.TrimSpace(exportCSV))
+				if err != nil {
+					return fmt.Errorf("resolve export csv path: %w", err)
+				}
+			}
+
+			res, err := client.StartRegionalProxies(cmd.Context(), model.RegionalLaunchRequest{
+				SubscriptionID: subID,
+				SyncFirst:      syncFirst,
+				Mode:           strings.TrimSpace(mode),
+				Protocol:       strings.TrimSpace(protocol),
+				Listen:         strings.TrimSpace(listen),
+				StartPort:      startPort,
+				IncludeGlobal:  includeGlobal,
+				AliveOnly:      aliveOnly,
+				MaxPerRegion:   maxPerRegion,
+				AuthMode:       strings.TrimSpace(authMode),
+				AuthUsername:   authUser,
+				AuthPassword:   authPass,
+				SyncMode:       strings.TrimSpace(syncMode),
+				ExportCSVPath:  absCSV,
+			})
+			if err != nil {
+				return err
+			}
+
+			if a.jsonOutput {
+				return writeJSON(cmd.OutOrStdout(), res)
+			}
+
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "Regional proxies ready (%s): %d binding(s) across %d group(s) [pools: +%d created, ~%d updated; groups: +%d created]\n",
+				strings.TrimSpace(mode), res.TotalBindings, res.GroupsMatched, res.PoolsCreated, res.PoolsUpdated, res.GroupsCreated)
+			if res.SyncedSubscriptions > 0 {
+				fmt.Fprintf(out, "  Synced Subscriptions: %d\n", res.SyncedSubscriptions)
+			}
+			if res.ExportedPath != "" {
+				fmt.Fprintf(out, "  Exported CSV:         %s\n", res.ExportedPath)
+			}
+			for _, w := range res.Warnings {
+				fmt.Fprintf(out, "  Warning:              %s\n", w)
+			}
+			if len(res.Bindings) > 0 {
+				fmt.Fprintln(out)
+				tw := newTabWriter(out)
+				fmt.Fprintln(tw, "PORT\tPROTO\tLISTEN\tPOOL\tTARGET\tAUTH")
+				for _, b := range res.Bindings {
+					target := b.TargetName
+					if target == "" {
+						target = b.TargetRef
+					}
+					auth := "none"
+					if b.Username != "" || b.Password != "" {
+						auth = b.Username + ":***"
+					}
+					fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\n",
+						b.Port,
+						b.Protocol,
+						b.Listen,
+						truncateStr(b.PoolName, 24),
+						truncateStr(target, 28),
+						auth,
+					)
+				}
+				return tw.Flush()
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().Int64Var(&subID, "sub", 0, "Limit regional launch to a specific subscription ID")
+	cmd.Flags().BoolVar(&syncFirst, "sync", false, "Sync subscription(s) before auto-grouping and launching pools")
+	cmd.Flags().StringVar(&mode, "mode", "gateway", "Launch mode: gateway (1 port per region) or batch (expand nodes per region)")
+	cmd.Flags().StringVar(&protocol, "protocol", "mixed", "Listener protocol: mixed, socks, http, or dual")
+	cmd.Flags().StringVar(&listen, "listen", "127.0.0.1", "Listen address")
+	cmd.Flags().IntVar(&startPort, "start-port", 20000, "Starting local port number")
+	cmd.Flags().BoolVar(&includeGlobal, "include-global", true, "Include global 自动选择 group")
+	cmd.Flags().BoolVar(&aliveOnly, "alive-only", false, "Include only live nodes in batches and verify regional gateways before listing or exporting")
+	cmd.Flags().IntVar(&maxPerRegion, "max-per-region", 0, "Maximum nodes per region in batch mode (0 = unlimited)")
+	cmd.Flags().StringVar(&authMode, "auth", "none", "Authentication mode: none, shared, or random")
+	cmd.Flags().StringVar(&authUser, "user", "", "Shared auth username (when --auth shared)")
+	cmd.Flags().StringVar(&authPass, "pass", "", "Shared auth password (when --auth shared)")
+	cmd.Flags().StringVar(&syncMode, "sync-mode", "dynamic", "Sync mode: dynamic or snapshot")
+	cmd.Flags().StringVar(&exportCSV, "export-csv", "", "Export resulting bindings to CSV file path")
 	return cmd
 }

@@ -200,8 +200,8 @@ func decodeEmbeddedOptions(ctx context.Context, data []byte) (context.Context, o
 	boxCtx := box.Context(
 		ctx,
 		include.InboundRegistry(),
-		include.OutboundRegistry(),
-		include.EndpointRegistry(),
+		BuildOutboundRegistry(),
+		BuildEndpointRegistry(),
 		include.DNSTransportRegistry(),
 		include.ServiceRegistry(),
 		include.CertificateProviderRegistry(),

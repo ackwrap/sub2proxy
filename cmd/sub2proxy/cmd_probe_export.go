@@ -327,15 +327,18 @@ func newExportCmd(a *cliContext) *cobra.Command {
 
 func newQuickCmd(a *cliContext) *cobra.Command {
 	var (
-		name        string
-		include     string
-		exclude     string
-		protocol    string
-		startPort   int
-		limit       int
-		aliveOnly   bool
-		probeExitIP bool
-		exportCSV   string
+		name          string
+		include       string
+		exclude       string
+		protocol      string
+		startPort     int
+		limit         int
+		aliveOnly     bool
+		probeExitIP   bool
+		exportCSV     string
+		byRegion      bool
+		mode          string
+		includeGlobal bool
 	)
 
 	cmd := &cobra.Command{
@@ -435,6 +438,85 @@ func newQuickCmd(a *cliContext) *cobra.Command {
 						return fmt.Errorf("probe delay: %w", err)
 					}
 				}
+			}
+
+			if byRegion {
+				absCSV := ""
+				if strings.TrimSpace(exportCSV) != "" {
+					absCSV, err = filepath.Abs(strings.TrimSpace(exportCSV))
+					if err != nil {
+						return fmt.Errorf("resolve export csv path: %w", err)
+					}
+				}
+
+				regionalRes, err := client.StartRegionalProxies(ctx, model.RegionalLaunchRequest{
+					SubscriptionID: targetSub.ID,
+					SyncFirst:      false,
+					Mode:           strings.TrimSpace(mode),
+					Protocol:       strings.TrimSpace(protocol),
+					Listen:         "127.0.0.1",
+					StartPort:      startPort,
+					IncludeGlobal:  includeGlobal,
+					AliveOnly:      aliveOnly,
+					MaxPerRegion:   limit,
+					AuthMode:       "none",
+					SyncMode:       "dynamic",
+					ExportCSVPath:  absCSV,
+					ProbeExitIP:    probeExitIP,
+				})
+				if err != nil {
+					return fmt.Errorf("start regional proxies: %w", err)
+				}
+
+				if a.jsonOutput {
+					return writeJSON(cmd.OutOrStdout(), map[string]any{
+						"daemon_started": startedNow,
+						"daemon_pid":     rt.PID,
+						"subscription":   targetSub,
+						"regional":       regionalRes,
+						"bindings":       regionalRes.Bindings,
+						"delay_probe":    delaySummary,
+						"exit_ip_probe":  regionalRes.ExitIPProbe,
+						"export":         regionalRes.Export,
+					})
+				}
+
+				out := cmd.OutOrStdout()
+				fmt.Fprintf(out, "Quick regional setup complete (daemon pid=%d, started_now=%t)\n", rt.PID, startedNow)
+				fmt.Fprintf(out, "  Subscription: #%d %s\n", targetSub.ID, targetSub.Name)
+				fmt.Fprintf(out, "  Regional:     mode=%s, groups=%d (+%d created), pools=+%d/~%d, bindings=%d\n",
+					strings.TrimSpace(mode), regionalRes.GroupsMatched, regionalRes.GroupsCreated,
+					regionalRes.PoolsCreated, regionalRes.PoolsUpdated, regionalRes.TotalBindings)
+				if delaySummary != nil {
+					fmt.Fprintf(out, "  Delay Probe:  %d/%d alive\n", delaySummary.Succeeded, delaySummary.Total)
+				}
+				if exitIPSummary := regionalRes.ExitIPProbe; exitIPSummary != nil {
+					fmt.Fprintf(out, "  Exit IP:      %d/%d probed\n", exitIPSummary.Succeeded, exitIPSummary.Total)
+				}
+				if regionalRes.ExportedPath != "" {
+					fmt.Fprintf(out, "  Export CSV:   %s\n", regionalRes.ExportedPath)
+				}
+				for _, w := range regionalRes.Warnings {
+					fmt.Fprintf(out, "  Warning:      %s\n", w)
+				}
+				if len(regionalRes.Bindings) > 0 {
+					fmt.Fprintln(out, "\nExposed regional proxies:")
+					tw := newTabWriter(out)
+					fmt.Fprintln(tw, "PORT\tPROTO\tLISTEN\tPOOL\tTARGET\tEXIT IP\tCOUNTRY")
+					for _, b := range regionalRes.Bindings {
+						target := b.TargetName
+						if target == "" {
+							target = b.TargetRef
+						}
+						fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
+							b.Port, b.Protocol, b.Listen,
+							truncateStr(b.PoolName, 22),
+							truncateStr(target, 28),
+							emptyDash(b.ExitIP), emptyDash(b.ExitCountry))
+					}
+					_ = tw.Flush()
+				}
+				return nil
 			}
 
 			poolName := subName + "-pool"
@@ -569,6 +651,9 @@ func newQuickCmd(a *cliContext) *cobra.Command {
 	cmd.Flags().BoolVar(&aliveOnly, "alive-only", false, "Probe node delay first and expose only alive nodes")
 	cmd.Flags().BoolVar(&probeExitIP, "probe-exit-ip", false, "Probe exit IP/country for all exposed pool ports")
 	cmd.Flags().StringVar(&exportCSV, "export-csv", "", "Export resulting pool bindings to CSV file path")
+	cmd.Flags().BoolVar(&byRegion, "by-region", false, "Auto-group nodes by region and launch regional proxies instead of a single flat batch pool")
+	cmd.Flags().StringVar(&mode, "mode", "gateway", "Regional launch mode when --by-region is set: gateway or batch")
+	cmd.Flags().BoolVar(&includeGlobal, "include-global", true, "Include global 自动选择 group when --by-region is set")
 	return cmd
 }
 

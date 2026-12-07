@@ -180,6 +180,7 @@ type Backend interface {
 	DeletePool(id int64) error
 	RebuildPool(id int64) ([]model.PortBinding, error)
 	PreviewPool(req model.ProxyPoolRequest) (*model.PoolPreviewResult, error)
+	StartRegionalProxies(ctx context.Context, req model.RegionalLaunchRequest) (*model.RegionalLaunchResult, error)
 	ListBindings(poolID int64) ([]model.PortBinding, error)
 	UpdateBinding(id int64, req model.PortBindingUpdateRequest) (*model.PortBinding, error)
 	DeleteBinding(id int64) error

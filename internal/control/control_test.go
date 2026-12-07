@@ -106,7 +106,7 @@ func newMockBackend() *mockBackend {
 			DownloadRate:      4096,
 			ActiveConnections: 4,
 			FeedAPIEnabled:    true,
-			FeedAPIListen:     "127.0.0.1:18080",
+			FeedAPIListen:     "127.0.0.1:38470",
 		},
 		settings: model.DefaultSettings(),
 		logs: []model.LogEntry{
@@ -464,6 +464,15 @@ func (m *mockBackend) PreviewPool(req model.ProxyPoolRequest) (*model.PoolPrevie
 		SkippedPorts: []int{20001},
 		Warnings:     []string{"port 20001 busy"},
 		Bindings:     m.bindings,
+	}, nil
+}
+
+func (m *mockBackend) StartRegionalProxies(ctx context.Context, req model.RegionalLaunchRequest) (*model.RegionalLaunchResult, error) {
+	return &model.RegionalLaunchResult{
+		GroupsMatched: 2,
+		PoolsCreated:  2,
+		TotalBindings: 2,
+		Bindings:      m.bindings,
 	}, nil
 }
 

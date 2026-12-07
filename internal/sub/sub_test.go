@@ -65,6 +65,57 @@ func openTestStore(t *testing.T) *store.Store {
 
 func boolPtr(v bool) *bool { return &v }
 
+func TestSyncRequiresLocalProxyWhenRequested(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte(sampleURIList))
+	}))
+	defer server.Close()
+
+	svc := New(openTestStore(t))
+	sub, err := svc.Create(model.SubscriptionRequest{Name: "proxied", URL: server.URL, UseProxy: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Sync(context.Background(), sub.ID); err == nil || !strings.Contains(err.Error(), "none is active") {
+		t.Fatalf("expected missing proxy error, got %v", err)
+	}
+	if calls.Load() != 0 {
+		t.Fatal("subscription was fetched directly without the requested local proxy")
+	}
+}
+
+func TestOversizedSyncPreservesExistingNodes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(sampleURIList))
+		chunk := strings.Repeat("#", 1024*1024)
+		for written := 0; written < maxResponseBytes; written += len(chunk) {
+			if _, err := w.Write([]byte(chunk)); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+
+	st := openTestStore(t)
+	svc := New(st)
+	sub, err := svc.Create(model.SubscriptionRequest{Name: "oversized", URL: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.ReplaceSubscriptionNodes(sub.ID, []model.ParsedNode{{UID: "existing", Name: "existing"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Sync(context.Background(), sub.ID); err == nil || !strings.Contains(err.Error(), "response exceeds") {
+		t.Fatalf("expected size error, got %v", err)
+	}
+	nodes, err := st.ListNodesBySubscription(sub.ID)
+	if err != nil || len(nodes) != 1 || nodes[0].UID != "existing" {
+		t.Fatalf("oversized sync changed the old nodes: %+v, %v", nodes, err)
+	}
+}
+
 func TestUserAgentOptions(t *testing.T) {
 	opts := UserAgentOptions()
 	if len(opts) < 6 {
@@ -387,7 +438,7 @@ func TestSyncUseProxyTransport(t *testing.T) {
 	}
 	nodes, err := st.ListNodesBySubscription(subItem.ID)
 	if err != nil || len(nodes) != 4 {
-		t.Fatalf("expected 4 nodes synced via proxy, got %d (err=%v)", len(nodes), err)
+		t.Fatalf("expected all 4 valid nodes synced via proxy, got %d (err=%v)", len(nodes), err)
 	}
 }
 
@@ -626,5 +677,139 @@ func TestSchedulerLifecycleAndRefresh(t *testing.T) {
 	}
 	if svc.ScheduledCount() != 0 {
 		t.Fatalf("ScheduledCount after disabling = %d, want 0", svc.ScheduledCount())
+	}
+}
+
+func TestBuiltinJunkFilterDefaultAndToggle(t *testing.T) {
+	const junkAndRealYAML = `proxies:
+  - name: "剩余流量：120GB"
+    type: trojan
+    server: notice1.example.com
+    port: 443
+    password: p1
+  - name: "套餐到期：2027-12-31"
+    type: trojan
+    server: notice2.example.com
+    port: 443
+    password: p2
+  - name: "官网地址：example.com"
+    type: trojan
+    server: notice3.example.com
+    port: 443
+    password: p3
+  - name: "防失联TG群"
+    type: trojan
+    server: notice4.example.com
+    port: 443
+    password: p4
+  - name: "Traffic Left 99GB"
+    type: trojan
+    server: notice5.example.com
+    port: 443
+    password: p5
+  - name: "🇭🇰 HK-01 低流量试用线路"
+    type: vless
+    server: hk1.example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    tls: true
+    servername: hk1.example.com
+  - name: "JP-01"
+    type: trojan
+    server: official.example.com
+    port: 443
+    password: secret-jp-official-host
+    sni: official.example.com
+  - name: "🇺🇸 US-01"
+    type: ss
+    server: us1.example.com
+    port: 8388
+    cipher: aes-256-gcm
+    password: us-password
+`
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(junkAndRealYAML))
+	}))
+	defer ts.Close()
+
+	st := openTestStore(t)
+	svc := New(st)
+
+	// Verify BuiltinJunkFilter defaults to true.
+	settings, err := st.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings failed: %v", err)
+	}
+	if !settings.BuiltinJunkFilter {
+		t.Fatalf("expected BuiltinJunkFilter to default to true")
+	}
+
+	subItem, err := svc.Create(model.SubscriptionRequest{
+		Name:       "Junk Filter Sub",
+		URL:        ts.URL,
+		SourceType: "http",
+	})
+	if err != nil {
+		t.Fatalf("Create subscription failed: %v", err)
+	}
+
+	// 1. Default BuiltinJunkFilter=true strips all 5 junk nodes while keeping real HK/JP/US nodes
+	//    including JP-01 whose server hostname contains "official".
+	if err := svc.Sync(context.Background(), subItem.ID); err != nil {
+		t.Fatalf("Sync with default junk filter failed: %v", err)
+	}
+
+	keptNodes, err := st.ListNodesBySubscription(subItem.ID)
+	if err != nil {
+		t.Fatalf("ListNodesBySubscription failed: %v", err)
+	}
+	if len(keptNodes) != 3 {
+		t.Fatalf("expected 3 real nodes kept with BuiltinJunkFilter=true, got %d: %+v", len(keptNodes), keptNodes)
+	}
+	byName := make(map[string]model.Node, len(keptNodes))
+	for _, n := range keptNodes {
+		byName[n.Name] = n
+	}
+	for _, wantName := range []string{"🇭🇰 HK-01 低流量试用线路", "JP-01", "🇺🇸 US-01"} {
+		if _, ok := byName[wantName]; !ok {
+			t.Fatalf("expected real node %q to be kept; got %+v", wantName, byName)
+		}
+	}
+	if byName["JP-01"].Server != "official.example.com" {
+		t.Fatalf("expected JP-01 server official.example.com to be preserved, got %q", byName["JP-01"].Server)
+	}
+
+	// An invalid regex left by an older daemon must not silently disable filtering.
+	invalid := settings
+	invalid.BuiltinJunkRegex = "["
+	if err := st.SaveSettings(invalid); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Sync(context.Background(), subItem.ID); err == nil {
+		t.Fatal("sync succeeded with an invalid legacy filter")
+	}
+	keptNodes, err = st.ListNodesBySubscription(subItem.ID)
+	if err != nil || len(keptNodes) != 3 {
+		t.Fatalf("invalid legacy filter changed the existing nodes: %+v, %v", keptNodes, err)
+	}
+
+	// 2. Disabling BuiltinJunkFilter preserves all 8 nodes (5 junk + 3 real).
+	settings.BuiltinJunkFilter = false
+	if err := st.SaveSettings(settings); err != nil {
+		t.Fatalf("SaveSettings(BuiltinJunkFilter=false) failed: %v", err)
+	}
+
+	if err := svc.Sync(context.Background(), subItem.ID); err != nil {
+		t.Fatalf("Sync with BuiltinJunkFilter=false failed: %v", err)
+	}
+
+	allNodes, err := st.ListNodesBySubscription(subItem.ID)
+	if err != nil {
+		t.Fatalf("ListNodesBySubscription after disabling junk filter failed: %v", err)
+	}
+	if len(allNodes) != 8 {
+		t.Fatalf("expected all 8 nodes preserved when BuiltinJunkFilter=false, got %d", len(allNodes))
 	}
 }

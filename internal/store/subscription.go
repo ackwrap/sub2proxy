@@ -32,7 +32,8 @@ SELECT
 	s.created_at,
 	s.updated_at
 FROM subscriptions s
-LEFT JOIN nodes n ON n.subscription_id = s.id
+LEFT JOIN subscription_nodes sn ON sn.subscription_id = s.id
+LEFT JOIN nodes n ON n.uid = sn.node_uid
 `
 
 func scanSubscription(scanner interface{ Scan(dest ...any) error }) (model.Subscription, error) {
@@ -198,9 +199,22 @@ func (s *Store) UpdateSubscription(id int64, req model.SubscriptionRequest) (*mo
 	return s.GetSubscription(id)
 }
 
-// DeleteSubscription removes a subscription (cascading its nodes and sync_history).
+// DeleteSubscription removes its memberships and history, keeping nodes shared by other subscriptions.
 func (s *Store) DeleteSubscription(id int64) error {
-	res, err := s.db.Exec(`DELETE FROM subscriptions WHERE id = ?`, id)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("store: begin delete subscription: %w", err)
+	}
+	defer rollbackQuietly(tx)
+
+	if _, err := tx.Exec(`DELETE FROM proxy_pools WHERE regional_managed = 1 AND source_type = 'group' AND source_id IN (
+		SELECT id FROM node_groups WHERE regional_subscription_id = ? AND regional_template <> '')`, id); err != nil {
+		return fmt.Errorf("store: delete subscription regional pools: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM node_groups WHERE regional_subscription_id = ? AND regional_template <> ''`, id); err != nil {
+		return fmt.Errorf("store: delete subscription regional groups: %w", err)
+	}
+	res, err := tx.Exec(`DELETE FROM subscriptions WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("store: delete subscription %d: %w", id, err)
 	}
@@ -211,6 +225,13 @@ func (s *Store) DeleteSubscription(id int64) error {
 	if affected == 0 {
 		return ErrNotFound
 	}
+	if _, err := tx.Exec(`DELETE FROM nodes WHERE NOT EXISTS (
+		SELECT 1 FROM subscription_nodes WHERE node_uid = nodes.uid)`); err != nil {
+		return fmt.Errorf("store: delete unshared subscription nodes: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit delete subscription: %w", err)
+	}
 	return nil
 }
 
@@ -219,7 +240,7 @@ func (s *Store) UpdateSubscriptionSyncState(id int64, status, errMsg string, syn
 	setClauses := []string{
 		"last_sync_status = ?",
 		"last_sync_error = ?",
-		"node_count = (SELECT COUNT(*) FROM nodes WHERE subscription_id = ?)",
+		"node_count = (SELECT COUNT(*) FROM subscription_nodes WHERE subscription_id = ?)",
 		"updated_at = ?",
 	}
 	args := []any{status, errMsg, id, nowUnix()}

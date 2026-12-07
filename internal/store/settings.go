@@ -73,6 +73,16 @@ func (s *Store) GetSettings() (model.Settings, error) {
 			if b, err := strconv.ParseBool(val); err == nil {
 				cfg.BypassLAN = b
 			}
+		case "builtin_junk_filter":
+			if b, err := strconv.ParseBool(val); err == nil {
+				cfg.BuiltinJunkFilter = b
+			}
+		case "builtin_junk_regex":
+			cfg.BuiltinJunkRegex = val
+		case "auto_group_on_sync":
+			if b, err := strconv.ParseBool(val); err == nil {
+				cfg.AutoGroupOnSync = b
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -103,6 +113,9 @@ func (s *Store) SaveSettings(cfg model.Settings) error {
 		{"tui_quit_behavior", cfg.TUIQuitBehavior},
 		{"language", cfg.Language},
 		{"bypass_lan", strconv.FormatBool(cfg.BypassLAN)},
+		{"builtin_junk_filter", strconv.FormatBool(cfg.BuiltinJunkFilter)},
+		{"builtin_junk_regex", cfg.BuiltinJunkRegex},
+		{"auto_group_on_sync", strconv.FormatBool(cfg.AutoGroupOnSync)},
 	}
 
 	tx, err := s.db.Begin()

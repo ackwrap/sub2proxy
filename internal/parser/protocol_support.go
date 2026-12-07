@@ -31,8 +31,10 @@ var embeddedSupportedProtocols = map[string]struct{}{
 	"hysteria":    {},
 	"hysteria2":   {},
 	"shadowsocks": {},
+	"snell":       {},
 	"socks":       {},
 	"ssh":         {},
+	"ssr":         {},
 	"trojan":      {},
 	"tuic":        {},
 	"vless":       {},
@@ -77,7 +79,7 @@ func EmbeddedUnsupportedReason(nodeType string) string {
 		return ""
 	}
 	switch nodeType {
-	case "ssr", "naive", "snell", "mieru":
+	case "naive", "mieru":
 		return fmt.Sprintf("protocol %s is not supported by the embedded sing-box core; requires an external patched sing-box binary", nodeType)
 	default:
 		return UnsupportedNodeProtocolReason(nodeType)

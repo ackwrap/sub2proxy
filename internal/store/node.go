@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -11,9 +12,9 @@ import (
 const nodeSelectSQL = `
 SELECT
 	n.uid,
-	n.subscription_id,
-	COALESCE(s.name, '') AS subscription_name,
-	n.name,
+	sn.subscription_id,
+	s.name,
+	sn.name,
 	n.custom_name,
 	n.name_overridden,
 	n.type,
@@ -32,19 +33,26 @@ SELECT
 	n.exit_asn,
 	n.exit_probed_at,
 	n.created_at,
-	n.updated_at
+	n.updated_at,
+	(SELECT json_group_array(json_object('id', src.id, 'name', src.name, 'node_name', member.name)
+	                         ORDER BY member.subscription_id)
+	 FROM subscription_nodes member
+	 JOIN subscriptions src ON src.id = member.subscription_id
+	 WHERE member.node_uid = n.uid)
 FROM nodes n
-LEFT JOIN subscriptions s ON s.id = n.subscription_id
+JOIN subscription_nodes sn ON sn.node_uid = n.uid
+JOIN subscriptions s ON s.id = sn.subscription_id
 `
+
+const firstNodeSubscriptionSQL = `sn.subscription_id = (
+	SELECT MIN(member.subscription_id) FROM subscription_nodes member WHERE member.node_uid = n.uid)`
 
 const nodeUpsertSQL = `
 INSERT INTO nodes (
-	uid, subscription_id, name, type, server, server_port,
+	uid, type, server, server_port,
 	raw, raw_json, unsupported_reason, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(uid) DO UPDATE SET
-	subscription_id    = excluded.subscription_id,
-	name               = excluded.name,
 	type               = excluded.type,
 	server             = excluded.server,
 	server_port        = excluded.server_port,
@@ -60,6 +68,7 @@ func scanNode(scanner interface{ Scan(dest ...any) error }) (model.Node, error) 
 		nameOverridden int
 		enabled        int
 		favorite       int
+		subscriptions  []byte
 	)
 	err := scanner.Scan(
 		&n.UID,
@@ -85,6 +94,7 @@ func scanNode(scanner interface{ Scan(dest ...any) error }) (model.Node, error) 
 		&n.ExitProbedAt,
 		&n.CreatedAt,
 		&n.UpdatedAt,
+		&subscriptions,
 	)
 	if err != nil {
 		return model.Node{}, err
@@ -92,6 +102,9 @@ func scanNode(scanner interface{ Scan(dest ...any) error }) (model.Node, error) 
 	n.NameOverridden = intToBool(nameOverridden)
 	n.Enabled = intToBool(enabled)
 	n.Favorite = intToBool(favorite)
+	if err := json.Unmarshal(subscriptions, &n.Subscriptions); err != nil {
+		return model.Node{}, fmt.Errorf("decode node subscriptions: %w", err)
+	}
 	return n, nil
 }
 
@@ -117,6 +130,16 @@ func dedupeParsedNodes(parsed []model.ParsedNode) []model.ParsedNode {
 // preserving user customizations and probe/exit-IP metadata for any existing UID.
 // Duplicate UIDs within parsed are deduplicated by keeping the first occurrence.
 func (s *Store) ReplaceSubscriptionNodes(subID int64, parsed []model.ParsedNode) (added, removed int, err error) {
+	return s.saveSubscriptionNodes(subID, parsed, true)
+}
+
+// UpsertManualNodes appends or updates parsed nodes under subID without deleting other nodes.
+func (s *Store) UpsertManualNodes(subID int64, parsed []model.ParsedNode) (int, error) {
+	imported, _, err := s.saveSubscriptionNodes(subID, parsed, false)
+	return imported, err
+}
+
+func (s *Store) saveSubscriptionNodes(subID int64, parsed []model.ParsedNode, replace bool) (added, removed int, err error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, 0, fmt.Errorf("store: begin replace subscription nodes: %w", err)
@@ -132,26 +155,27 @@ func (s *Store) ReplaceSubscriptionNodes(subID int64, parsed []model.ParsedNode)
 	}
 
 	existingUIDs := make(map[string]struct{})
-	rows, err := tx.Query(`SELECT uid FROM nodes WHERE subscription_id = ?`, subID)
-	if err != nil {
-		return 0, 0, fmt.Errorf("store: query existing nodes for sub %d: %w", subID, err)
-	}
-	for rows.Next() {
-		var uid string
-		if err := rows.Scan(&uid); err != nil {
-			_ = rows.Close()
-			return 0, 0, fmt.Errorf("store: scan existing node uid: %w", err)
+	if replace {
+		rows, err := tx.Query(`SELECT node_uid FROM subscription_nodes WHERE subscription_id = ?`, subID)
+		if err != nil {
+			return 0, 0, fmt.Errorf("store: query existing nodes for sub %d: %w", subID, err)
 		}
-		existingUIDs[uid] = struct{}{}
-	}
-	if err := rows.Err(); err != nil {
+		for rows.Next() {
+			var uid string
+			if err := rows.Scan(&uid); err != nil {
+				_ = rows.Close()
+				return 0, 0, fmt.Errorf("store: scan existing node uid: %w", err)
+			}
+			existingUIDs[uid] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return 0, 0, fmt.Errorf("store: iterate existing node uids: %w", err)
+		}
 		_ = rows.Close()
-		return 0, 0, fmt.Errorf("store: iterate existing node uids: %w", err)
 	}
-	_ = rows.Close()
 
 	deduped := dedupeParsedNodes(parsed)
-	newUIDs := make(map[string]struct{}, len(deduped))
 	now := nowUnix()
 
 	stmt, err := tx.Prepare(nodeUpsertSQL)
@@ -159,16 +183,21 @@ func (s *Store) ReplaceSubscriptionNodes(subID int64, parsed []model.ParsedNode)
 		return 0, 0, fmt.Errorf("store: prepare node upsert: %w", err)
 	}
 	defer stmt.Close()
+	memberStmt, err := tx.Prepare(`
+		INSERT INTO subscription_nodes (subscription_id, node_uid, name) VALUES (?, ?, ?)
+		ON CONFLICT(subscription_id, node_uid) DO UPDATE SET name = excluded.name`)
+	if err != nil {
+		return 0, 0, fmt.Errorf("store: prepare subscription membership upsert: %w", err)
+	}
+	defer memberStmt.Close()
 
 	for _, p := range deduped {
-		newUIDs[p.UID] = struct{}{}
 		if _, existed := existingUIDs[p.UID]; !existed {
 			added++
 		}
+		delete(existingUIDs, p.UID)
 		if _, err := stmt.Exec(
 			p.UID,
-			subID,
-			p.Name,
 			p.Type,
 			p.Server,
 			p.ServerPort,
@@ -180,19 +209,24 @@ func (s *Store) ReplaceSubscriptionNodes(subID int64, parsed []model.ParsedNode)
 		); err != nil {
 			return 0, 0, fmt.Errorf("store: upsert node %q: %w", p.UID, err)
 		}
-	}
-
-	for uid := range existingUIDs {
-		if _, kept := newUIDs[uid]; !kept {
-			if _, err := tx.Exec(`DELETE FROM nodes WHERE subscription_id = ? AND uid = ?`, subID, uid); err != nil {
-				return 0, 0, fmt.Errorf("store: delete removed node %q: %w", uid, err)
-			}
-			removed++
+		if _, err := memberStmt.Exec(subID, p.UID, p.Name); err != nil {
+			return 0, 0, fmt.Errorf("store: upsert membership for node %q: %w", p.UID, err)
 		}
 	}
 
+	for uid := range existingUIDs {
+		if _, err := tx.Exec(`DELETE FROM subscription_nodes WHERE subscription_id = ? AND node_uid = ?`, subID, uid); err != nil {
+			return 0, 0, fmt.Errorf("store: remove node %q from subscription: %w", uid, err)
+		}
+		if _, err := tx.Exec(`DELETE FROM nodes WHERE uid = ? AND NOT EXISTS (
+			SELECT 1 FROM subscription_nodes WHERE node_uid = nodes.uid)`, uid); err != nil {
+			return 0, 0, fmt.Errorf("store: delete unshared node %q: %w", uid, err)
+		}
+		removed++
+	}
+
 	if _, err := tx.Exec(
-		`UPDATE subscriptions SET node_count = (SELECT COUNT(*) FROM nodes WHERE subscription_id = ?), updated_at = ? WHERE id = ?`,
+		`UPDATE subscriptions SET node_count = (SELECT COUNT(*) FROM subscription_nodes WHERE subscription_id = ?), updated_at = ? WHERE id = ?`,
 		subID, now, subID,
 	); err != nil {
 		return 0, 0, fmt.Errorf("store: update subscription node_count: %w", err)
@@ -204,63 +238,6 @@ func (s *Store) ReplaceSubscriptionNodes(subID int64, parsed []model.ParsedNode)
 	return added, removed, nil
 }
 
-// UpsertManualNodes appends or updates parsed nodes under subID without deleting other nodes.
-func (s *Store) UpsertManualNodes(subID int64, parsed []model.ParsedNode) (imported int, err error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, fmt.Errorf("store: begin upsert manual nodes: %w", err)
-	}
-	defer rollbackQuietly(tx)
-
-	var subExists int
-	if err := tx.QueryRow(`SELECT COUNT(1) FROM subscriptions WHERE id = ?`, subID).Scan(&subExists); err != nil {
-		return 0, fmt.Errorf("store: check subscription %d: %w", subID, err)
-	}
-	if subExists == 0 {
-		return 0, ErrNotFound
-	}
-
-	deduped := dedupeParsedNodes(parsed)
-	now := nowUnix()
-
-	stmt, err := tx.Prepare(nodeUpsertSQL)
-	if err != nil {
-		return 0, fmt.Errorf("store: prepare manual node upsert: %w", err)
-	}
-	defer stmt.Close()
-
-	for _, p := range deduped {
-		if _, err := stmt.Exec(
-			p.UID,
-			subID,
-			p.Name,
-			p.Type,
-			p.Server,
-			p.ServerPort,
-			p.Raw,
-			p.RawJSON,
-			p.UnsupportedReason,
-			now,
-			now,
-		); err != nil {
-			return 0, fmt.Errorf("store: upsert manual node %q: %w", p.UID, err)
-		}
-		imported++
-	}
-
-	if _, err := tx.Exec(
-		`UPDATE subscriptions SET node_count = (SELECT COUNT(*) FROM nodes WHERE subscription_id = ?), updated_at = ? WHERE id = ?`,
-		subID, now, subID,
-	); err != nil {
-		return 0, fmt.Errorf("store: update subscription node_count: %w", err)
-	}
-
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("store: commit upsert manual nodes: %w", err)
-	}
-	return imported, nil
-}
-
 // ListNodes returns nodes matching filter, enriched with SubscriptionName and BoundPorts.
 func (s *Store) ListNodes(filter model.NodeFilter) ([]model.Node, error) {
 	var (
@@ -269,8 +246,10 @@ func (s *Store) ListNodes(filter model.NodeFilter) ([]model.Node, error) {
 	)
 
 	if filter.SubscriptionID > 0 {
-		where = append(where, "n.subscription_id = ?")
+		where = append(where, "sn.subscription_id = ?")
 		args = append(args, filter.SubscriptionID)
+	} else {
+		where = append(where, firstNodeSubscriptionSQL)
 	}
 	if proto := strings.TrimSpace(filter.Protocol); proto != "" {
 		parts := strings.Split(proto, ",")
@@ -305,7 +284,7 @@ func (s *Store) ListNodes(filter model.NodeFilter) ([]model.Node, error) {
 	if kw := strings.TrimSpace(filter.Keyword); kw != "" {
 		like := "%" + strings.ToLower(kw) + "%"
 		where = append(where, `(
-			LOWER(n.name) LIKE ? OR
+			LOWER(sn.name) LIKE ? OR
 			LOWER(n.custom_name) LIKE ? OR
 			LOWER(n.server) LIKE ? OR
 			LOWER(n.type) LIKE ? OR
@@ -331,16 +310,16 @@ func (s *Store) ListNodes(filter model.NodeFilter) ([]model.Node, error) {
 			END ASC,
 			n.latency_ms ASC,
 			n.favorite DESC,
-			LOWER(n.name) ASC,
+			LOWER(sn.name) ASC,
 			n.uid ASC`
 	case "name":
 		query += ` ORDER BY
-			LOWER(CASE WHEN n.name_overridden = 1 AND n.custom_name != '' THEN n.custom_name ELSE n.name END) ASC,
+			LOWER(CASE WHEN n.name_overridden = 1 AND n.custom_name != '' THEN n.custom_name ELSE sn.name END) ASC,
 			n.uid ASC`
 	case "type":
-		query += ` ORDER BY LOWER(n.type) ASC, LOWER(n.name) ASC, n.uid ASC`
+		query += ` ORDER BY LOWER(n.type) ASC, LOWER(sn.name) ASC, n.uid ASC`
 	default:
-		query += ` ORDER BY n.favorite DESC, n.subscription_id ASC, n.created_at ASC, n.name ASC, n.uid ASC`
+		query += ` ORDER BY n.favorite DESC, sn.subscription_id ASC, n.created_at ASC, sn.name ASC, n.uid ASC`
 	}
 
 	rows, err := s.db.Query(query, args...)
@@ -412,7 +391,7 @@ func (s *Store) ListNodesBySubscription(subID int64) ([]model.Node, error) {
 
 // GetNode fetches a single node by UID, including SubscriptionName and BoundPorts.
 func (s *Store) GetNode(uid string) (*model.Node, error) {
-	row := s.db.QueryRow(nodeSelectSQL+` WHERE n.uid = ?`, uid)
+	row := s.db.QueryRow(nodeSelectSQL+` WHERE n.uid = ? AND `+firstNodeSubscriptionSQL, uid)
 	n, err := scanNode(row)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -525,7 +504,7 @@ func (s *Store) UpdateNodeExitIP(uid string, ip, country, asn string, probedAt i
 	return nil
 }
 
-// DeleteNode deletes a single node by UID and refreshes its subscription's node_count.
+// DeleteNode deletes the node and removes it from all of its subscriptions.
 func (s *Store) DeleteNode(uid string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -533,24 +512,24 @@ func (s *Store) DeleteNode(uid string) error {
 	}
 	defer rollbackQuietly(tx)
 
-	var subID int64
-	err = tx.QueryRow(`SELECT subscription_id FROM nodes WHERE uid = ?`, uid).Scan(&subID)
-	if err != nil {
-		if err == sql.ErrNoRows {
-			return ErrNotFound
-		}
-		return fmt.Errorf("store: lookup node %q: %w", uid, err)
-	}
-
-	if _, err := tx.Exec(`DELETE FROM nodes WHERE uid = ?`, uid); err != nil {
-		return fmt.Errorf("store: delete node %q: %w", uid, err)
-	}
-
 	if _, err := tx.Exec(
-		`UPDATE subscriptions SET node_count = (SELECT COUNT(*) FROM nodes WHERE subscription_id = ?), updated_at = ? WHERE id = ?`,
-		subID, nowUnix(), subID,
+		`UPDATE subscriptions SET node_count = (SELECT COUNT(*) FROM subscription_nodes
+		 WHERE subscription_id = subscriptions.id AND node_uid <> ?), updated_at = ?
+		 WHERE id IN (SELECT subscription_id FROM subscription_nodes WHERE node_uid = ?)`,
+		uid, nowUnix(), uid,
 	); err != nil {
 		return fmt.Errorf("store: update subscription node_count: %w", err)
+	}
+	res, err := tx.Exec(`DELETE FROM nodes WHERE uid = ?`, uid)
+	if err != nil {
+		return fmt.Errorf("store: delete node %q: %w", uid, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: delete node rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
 	}
 
 	if err := tx.Commit(); err != nil {

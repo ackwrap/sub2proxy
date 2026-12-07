@@ -54,6 +54,12 @@ func (m *AppModel) handleSubsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, m.setToast(components.ToastWarn, m.tr("No subscription selected", "未选中任何订阅"))
 	case "U":
 		return m, m.syncAllSubsCmd()
+	case "S":
+		var subID int64
+		if sub := m.selectedSub(); sub != nil {
+			subID = sub.ID
+		}
+		m.openStartRegionalProxiesModal(subID, true)
 	case " ":
 		if sub := m.selectedSub(); sub != nil {
 			return m, m.toggleSubEnabledCmd(*sub)
@@ -238,7 +244,7 @@ func (m *AppModel) openAddSubModal() {
 			{Label: m.tr("file (Local File)", "file (本地文件)"), Value: "file"},
 		}},
 		{Key: "user_agent", Label: "User-Agent", Kind: components.FieldSelect, Options: m.uaSelectOptions("")},
-		{Key: "use_proxy", Label: m.tr("Use Local Proxy", "经本地代理拉取"), Kind: components.FieldToggle, BoolValue: false, Hint: m.tr("Fetch via active proxy", "通过已有本地代理更新")},
+		{Key: "use_proxy", Label: m.tr("Use Local Proxy", "经本地代理拉取"), Kind: components.FieldToggle, BoolValue: false, Hint: m.tr("Requires an active local proxy", "没有可用的本地代理时同步失败")},
 		{Key: "sync_mode", Label: m.tr("Sync Schedule", "定时同步"), Kind: components.FieldSelect, Value: "off", Options: []components.SelectOption{
 			{Label: m.tr("off (Manual only)", "off (仅手动同步)"), Value: "off"},
 			{Label: m.tr("interval (e.g. 6h)", "interval (定时间隔，如 6h)"), Value: "interval"},
@@ -271,7 +277,7 @@ func (m *AppModel) openEditSubModal(sub model.Subscription) {
 			{Label: m.tr("manual (Manual Import)", "manual (手动导入)"), Value: "manual"},
 		}},
 		{Key: "user_agent", Label: "User-Agent", Kind: components.FieldSelect, Value: sub.UserAgent, Options: m.uaSelectOptions(sub.UserAgent)},
-		{Key: "use_proxy", Label: m.tr("Use Local Proxy", "经本地代理拉取"), Kind: components.FieldToggle, BoolValue: sub.UseProxy},
+		{Key: "use_proxy", Label: m.tr("Use Local Proxy", "经本地代理拉取"), Kind: components.FieldToggle, BoolValue: sub.UseProxy, Hint: m.tr("Requires an active local proxy", "没有可用的本地代理时同步失败")},
 		{Key: "sync_mode", Label: m.tr("Sync Schedule", "定时同步"), Kind: components.FieldSelect, Value: syncMode, Options: []components.SelectOption{
 			{Label: m.tr("off (Manual only)", "off (仅手动同步)"), Value: "off"},
 			{Label: m.tr("interval", "interval (定时间隔)"), Value: "interval"},
@@ -309,10 +315,18 @@ func (m *AppModel) openSubFilterPreviewModal(sub model.Subscription) {
 		{Key: "include_regex", Label: m.tr("Include Regex", "包含正则"), Kind: components.FieldText, Value: sub.IncludeRegex, Placeholder: m.tr("e.g. HK|JP|US|SG", "如: HK|JP|US|SG")},
 		{Key: "exclude_regex", Label: m.tr("Exclude Regex", "排除正则"), Kind: components.FieldText, Value: sub.ExcludeRegex, Placeholder: m.tr("e.g. 过期|流量|官网|倍率", "如: 过期|流量|官网|倍率")},
 	}
+	junkState := m.tr("OFF", "关闭")
+	if m.settings.BuiltinJunkFilter {
+		junkState = m.tr("ON", "开启")
+	}
 	fm := m.newFormModal(
 		"sub.filter",
 		m.trf("Filter Preview — %s (#%d)", "过滤预览 — %s (#%d)", sub.Name, sub.ID),
-		m.tr("Press F2 (or Ctrl+P) to preview matched/excluded nodes, then Ctrl+S to save regex to subscription", "按 F2（或 Ctrl+P）预览匹配/排除结果，按 Ctrl+S 保存过滤规则到订阅"),
+		m.trf(
+			"Built-in Junk Filter: %s | Press F2 (or Ctrl+P) to preview matched/excluded nodes, Ctrl+S to save regex",
+			"内置垃圾过滤: %s | 按 F2（或 Ctrl+P）预览匹配/排除结果，按 Ctrl+S 保存过滤规则到订阅",
+			junkState,
+		),
 		fields,
 	)
 	fm.HasPreview = true
@@ -586,4 +600,3 @@ func (m *AppModel) loadSyncHistoryCmd(subID int64, name string) tea.Cmd {
 		return syncHistoryLoadedMsg{subName: name, items: items, err: err}
 	}
 }
-

@@ -151,7 +151,7 @@ func newSubAddCmd(a *cliContext) *cobra.Command {
 	cmd.Flags().StringVar(&subURL, "url", "", "Subscription HTTP(S) URL or local file path (required)")
 	cmd.Flags().StringVar(&sourceType, "source", "http", "Subscription source type: http or file")
 	cmd.Flags().StringVar(&ua, "ua", "", "Custom or preset User-Agent header")
-	cmd.Flags().BoolVar(&useProxy, "use-proxy", false, "Fetch subscription through an active local proxy")
+	cmd.Flags().BoolVar(&useProxy, "use-proxy", false, "Require an active local proxy to fetch the subscription")
 	cmd.Flags().StringVar(&cronExpr, "cron", "", "Cron expression for scheduled automatic sync")
 	cmd.Flags().StringVar(&include, "include", "", "Include node name regex filter")
 	cmd.Flags().StringVar(&exclude, "exclude", "", "Exclude node name regex filter")

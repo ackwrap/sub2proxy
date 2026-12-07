@@ -7,6 +7,9 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/sagernet/sing-box/option"
+
+	"sub2proxy/internal/core/ssr"
 	"sub2proxy/internal/model"
 )
 
@@ -17,15 +20,6 @@ const (
 	fallbackToleranceMS = 5000
 	maxChainHops        = 64
 )
-
-var embeddedUnsupportedProtocols = map[string]struct{}{
-	"ssr":          {},
-	"shadowsocksr": {},
-	"naive":        {},
-	"snell":        {},
-	"mieru":        {},
-	"shadowtls":    {},
-}
 
 // GroupBuildSpec pairs a NodeGroup definition with its resolved ordered member UIDs.
 type GroupBuildSpec struct {
@@ -103,16 +97,12 @@ func GenerateConfig(input ConfigInput) ([]byte, ConfigMeta, error) {
 
 		proto := strings.ToLower(strings.TrimSpace(node.Type))
 		if input.EmbeddedMode {
-			if _, unsupported := embeddedUnsupportedProtocols[proto]; unsupported {
-				reason := strings.TrimSpace(node.UnsupportedReason)
-				if reason == "" {
-					reason = "unsupported protocol in embedded mode: " + proto
-				}
+			if reason := strings.TrimSpace(node.UnsupportedReason); reason != "" {
 				meta.SkippedNodes[node.UID] = reason
 				continue
 			}
-			if reason := strings.TrimSpace(node.UnsupportedReason); reason != "" {
-				meta.SkippedNodes[node.UID] = reason
+			if proto != "" && !IsEmbeddedProtocolSupported(proto) {
+				meta.SkippedNodes[node.UID] = EmbeddedProtocolUnsupportedReason(proto)
 				continue
 			}
 		}
@@ -125,7 +115,7 @@ func GenerateConfig(input ConfigInput) ([]byte, ConfigMeta, error) {
 		}
 
 		var rawMap map[string]any
-		if err := json.Unmarshal([]byte(node.RawJSON), &rawMap); err != nil {
+		if err := json.Unmarshal([]byte(node.RawJSON), &rawMap); err != nil || rawMap == nil {
 			reason := "invalid node raw_json"
 			meta.SkippedNodes[node.UID] = reason
 			meta.Warnings = append(meta.Warnings, fmt.Sprintf("node %s (%s): %s", node.UID, node.DisplayName(), reason))
@@ -134,8 +124,6 @@ func GenerateConfig(input ConfigInput) ([]byte, ConfigMeta, error) {
 
 		if jsonType, ok := rawMap["type"].(string); ok && strings.TrimSpace(jsonType) != "" {
 			proto = strings.ToLower(strings.TrimSpace(jsonType))
-		} else if proto != "" {
-			rawMap["type"] = proto
 		}
 		if proto == "" {
 			reason := "missing node protocol type"
@@ -144,16 +132,38 @@ func GenerateConfig(input ConfigInput) ([]byte, ConfigMeta, error) {
 			continue
 		}
 
-		if input.EmbeddedMode {
-			if _, unsupported := embeddedUnsupportedProtocols[proto]; unsupported {
-				reason := "unsupported protocol in embedded mode: " + proto
-				meta.SkippedNodes[node.UID] = reason
-				continue
+		canonicalProto := NormalizeProtocolForCore(proto)
+		if input.EmbeddedMode && !IsEmbeddedProtocolSupported(canonicalProto) {
+			meta.SkippedNodes[node.UID] = EmbeddedProtocolUnsupportedReason(proto)
+			continue
+		}
+		rawMap["type"] = canonicalProto
+
+		if udpVal, ok := rawMap["udp"]; ok {
+			if b, isBool := udpVal.(bool); isBool && !b {
+				if _, hasNet := rawMap["network"]; !hasNet {
+					rawMap["network"] = "tcp"
+				}
 			}
+			delete(rawMap, "udp")
+		}
+
+		switch canonicalProto {
+		case "shadowsocksr":
+			normalizeShadowsocksRForCore(rawMap)
+			if input.EmbeddedMode {
+				if err := validateEmbeddedSSR(rawMap); err != nil {
+					meta.SkippedNodes[node.UID] = err.Error()
+					meta.Warnings = append(meta.Warnings, fmt.Sprintf("node %s (%s): unsupported ShadowsocksR options: %s", node.UID, node.DisplayName(), RedactMessage(err.Error())))
+					continue
+				}
+			}
+		case "snell":
+			normalizeSnellForCore(rawMap)
 		}
 
 		isEndpoint := false
-		if proto == "wireguard" {
+		if canonicalProto == "wireguard" {
 			if _, hasPeers := rawMap["peers"]; hasPeers {
 				isEndpoint = true
 			} else if input.EmbeddedMode {
@@ -471,6 +481,105 @@ func normalizeLogLevel(level string) string {
 		return strings.ToLower(strings.TrimSpace(level))
 	default:
 		return "info"
+	}
+}
+
+func validateEmbeddedSSR(rawMap map[string]any) error {
+	raw, err := json.Marshal(rawMap)
+	if err != nil {
+		return err
+	}
+	var options option.ShadowsocksROutboundOptions
+	if err := json.Unmarshal(raw, &options); err != nil {
+		return err
+	}
+	return ssr.ValidateOptions(options)
+}
+
+func normalizeShadowsocksRForCore(rawMap map[string]any) {
+	rawMap["type"] = "shadowsocksr"
+	moveKeyIfAbsent(rawMap, "port", "server_port")
+	moveKeyIfAbsent(rawMap, "cipher", "method")
+	moveKeyIfAbsent(rawMap, "protocol-param", "protocol_param")
+	moveKeyIfAbsent(rawMap, "obfs-param", "obfs_param")
+	normalizeUDPFlagForCore(rawMap)
+	delete(rawMap, "group")
+}
+
+func normalizeSnellForCore(rawMap map[string]any) {
+	rawMap["type"] = "snell"
+	moveKeyIfAbsent(rawMap, "port", "server_port")
+	moveKeyIfAbsent(rawMap, "user-key", "userkey")
+	moveKeyIfAbsent(rawMap, "obfs-mode", "obfs_mode")
+	moveKeyIfAbsent(rawMap, "obfs-host", "obfs_host")
+
+	for _, obfsKey := range []string{"obfs-opts", "obfs_opts"} {
+		if obfsOpts, ok := rawMap[obfsKey].(map[string]any); ok {
+			if mode, ok := obfsOpts["mode"].(string); ok && strings.TrimSpace(mode) != "" {
+				if _, exists := rawMap["obfs_mode"]; !exists {
+					rawMap["obfs_mode"] = strings.TrimSpace(mode)
+				}
+			}
+			if host, ok := obfsOpts["host"].(string); ok && strings.TrimSpace(host) != "" {
+				if _, exists := rawMap["obfs_host"]; !exists {
+					rawMap["obfs_host"] = strings.TrimSpace(host)
+				}
+			}
+		}
+		delete(rawMap, obfsKey)
+	}
+
+	version := anyToInt(rawMap["version"])
+	if version == 0 || version == 5 {
+		version = 4
+	}
+	rawMap["version"] = version
+	if version == 6 {
+		delete(rawMap, "obfs_mode")
+		delete(rawMap, "obfs_host")
+	} else if version == 4 {
+		delete(rawMap, "mode")
+	}
+	normalizeUDPFlagForCore(rawMap)
+}
+
+func normalizeUDPFlagForCore(rawMap map[string]any) {
+	if udpVal, ok := rawMap["udp"]; ok {
+		if b, isBool := udpVal.(bool); isBool && !b {
+			if _, hasNet := rawMap["network"]; !hasNet {
+				rawMap["network"] = "tcp"
+			}
+		}
+		delete(rawMap, "udp")
+	}
+}
+
+func moveKeyIfAbsent(rawMap map[string]any, from, to string) {
+	if val, ok := rawMap[from]; ok {
+		if _, exists := rawMap[to]; !exists {
+			rawMap[to] = val
+		}
+		delete(rawMap, from)
+	}
+}
+
+func anyToInt(v any) int {
+	switch val := v.(type) {
+	case int:
+		return val
+	case int32:
+		return int(val)
+	case int64:
+		return int(val)
+	case uint64:
+		return int(val)
+	case float64:
+		return int(val)
+	case string:
+		n, _ := strconv.Atoi(strings.TrimSpace(val))
+		return n
+	default:
+		return 0
 	}
 }
 

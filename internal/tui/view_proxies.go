@@ -135,6 +135,8 @@ func (m *AppModel) handleProxiesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.bindingCursor++
 			}
 		}
+	case "S":
+		m.openStartRegionalProxiesModal(0, false)
 	case "b":
 		m.openBatchPoolWizard("group", 0, nil)
 	case "g":
@@ -481,6 +483,152 @@ func (m *AppModel) renderBindingsPane(w, h int) string {
 }
 
 // --- Pool, Binding & Export Modals ---
+
+func (m *AppModel) openStartRegionalProxiesModal(subID int64, syncFirst bool) {
+	subOpts := []components.SelectOption{
+		{Label: m.tr("All Subscriptions", "全部订阅"), Value: "0"},
+	}
+	selectedScope := "0"
+	for _, s := range m.subs {
+		val := strconv.FormatInt(s.ID, 10)
+		subOpts = append(subOpts, components.SelectOption{
+			Label: fmt.Sprintf("#%d %s (%d)", s.ID, s.Name, s.NodeCount),
+			Value: val,
+		})
+		if subID > 0 && s.ID == subID {
+			selectedScope = val
+		}
+	}
+	if subID > 0 && selectedScope == "0" {
+		val := strconv.FormatInt(subID, 10)
+		subOpts = append(subOpts, components.SelectOption{
+			Label: m.trf("Subscription #%d", "订阅 #%d", subID),
+			Value: val,
+		})
+		selectedScope = val
+	}
+
+	defaultListen := nonEmpty(m.settings.DefaultListen, "127.0.0.1")
+	defaultProto := nonEmpty(m.settings.DefaultProtocol, "mixed")
+	defaultAuth := nonEmpty(m.settings.DefaultAuthMode, "none")
+	suggestedPort := m.nextFreePort(20000)
+
+	fields := []*components.FormField{
+		{
+			Key:     "sub_scope",
+			Label:   m.tr("Subscription Scope", "订阅范围"),
+			Kind:    components.FieldSelect,
+			Value:   selectedScope,
+			Options: subOpts,
+		},
+		{
+			Key:       "sync_first",
+			Label:     m.tr("Sync Before Launch", "启动前同步订阅"),
+			Kind:      components.FieldToggle,
+			BoolValue: syncFirst,
+			Hint:      m.tr("Fetch & filter latest nodes before grouping", "分组建池前先拉取并过滤最新节点"),
+		},
+		{
+			Key:   "mode",
+			Label: m.tr("Launch Mode", "启动模式"),
+			Kind:  components.FieldSelect,
+			Value: "gateway",
+			Options: []components.SelectOption{
+				{Label: m.tr("gateway (1 mixed port per region)", "gateway (每地区1个高可用混合端口)"), Value: "gateway"},
+				{Label: m.tr("batch (expand nodes per region)", "batch (按地区批量展开全部节点)"), Value: "batch"},
+			},
+			Hint: m.tr("gateway = 1 mixed port per region; batch = expand nodes per region", "gateway = 每地区1个高可用混合端口；batch = 按地区批量展开全部节点"),
+		},
+		{
+			Key:   "protocol",
+			Label: m.tr("Protocol", "代理协议"),
+			Kind:  components.FieldSelect,
+			Value: defaultProto,
+			Options: []components.SelectOption{
+				{Label: m.tr("mixed (SOCKS5 + HTTP on same port)", "mixed (同端口同时支持 SOCKS5 + HTTP)"), Value: "mixed"},
+				{Label: m.tr("socks (SOCKS5 only)", "socks (仅 SOCKS5)"), Value: "socks"},
+				{Label: m.tr("http (HTTP only)", "http (仅 HTTP)"), Value: "http"},
+				{Label: m.tr("dual (Paired SOCKS5 + HTTP ports)", "dual (成对分配 SOCKS5 + HTTP 双端口)"), Value: "dual"},
+			},
+		},
+		{
+			Key:         "listen",
+			Label:       m.tr("Listen Addr", "监听地址"),
+			Kind:        components.FieldText,
+			Value:       defaultListen,
+			Placeholder: m.tr("127.0.0.1 or 0.0.0.0", "127.0.0.1 或 0.0.0.0"),
+		},
+		{
+			Key:      "start_port",
+			Label:    m.tr("Start Port", "起始端口"),
+			Kind:     components.FieldText,
+			Value:    strconv.Itoa(suggestedPort),
+			Required: true,
+		},
+		{
+			Key:       "include_global",
+			Label:     m.tr("Include Global Group", "包含全局自动选择"),
+			Kind:      components.FieldToggle,
+			BoolValue: true,
+			Hint:      m.tr("Include 自动选择 global gateway", "包含「自动选择」全局高可用网关"),
+		},
+		{
+			Key:       "alive_only",
+			Label:     m.tr("Alive Only", "仅存活节点"),
+			Kind:      components.FieldToggle,
+			BoolValue: false,
+			Hint:      m.tr("Use live batch nodes and verify gateways before listing or exporting", "批量池仅用存活节点；网关先自检再列出或导出"),
+		},
+		{
+			Key:         "max_per_region",
+			Label:       m.tr("Max Per Region", "每地区上限 (0=不限)"),
+			Kind:        components.FieldText,
+			Value:       "0",
+			Placeholder: m.tr("0 = unlimited (for batch mode)", "0 = 不限（batch 模式生效）"),
+		},
+		{
+			Key:   "auth_mode",
+			Label: m.tr("Auth Mode", "认证方式"),
+			Kind:  components.FieldSelect,
+			Value: defaultAuth,
+			Options: []components.SelectOption{
+				{Label: m.tr("none (No authentication)", "none (无认证)"), Value: "none"},
+				{Label: m.tr("shared (Same user/pass for all)", "shared (所有端口共用账密)"), Value: "shared"},
+				{Label: m.tr("random (Unique user/pass per port)", "random (每端口随机独立账密)"), Value: "random"},
+			},
+		},
+		{
+			Key:         "auth_user",
+			Label:       m.tr("Auth Username", "认证用户名"),
+			Kind:        components.FieldText,
+			Value:       m.settings.DefaultAuthUsername,
+			Placeholder: m.tr("used when auth=shared", "auth=shared 时生效"),
+		},
+		{
+			Key:         "auth_pass",
+			Label:       m.tr("Auth Password", "认证密码"),
+			Kind:        components.FieldText,
+			Value:       m.settings.DefaultAuthPassword,
+			Placeholder: m.tr("used when auth=shared", "auth=shared 时生效"),
+		},
+		{
+			Key:         "export_csv",
+			Label:       m.tr("Export CSV Path", "导出 CSV 路径"),
+			Kind:        components.FieldText,
+			Value:       "",
+			Placeholder: m.tr("optional e.g. regional-proxies.csv", "可选，留空不导出"),
+		},
+	}
+
+	fm := m.newFormModal(
+		"pool.start_regions",
+		m.tr("Start Regional Mixed Proxies", "一键按地区启动混合代理"),
+		m.tr("Auto-filters junk nodes, groups by region, and starts local mixed proxy ports immediately", "自动过滤垃圾节点、按地区智能分组并立即启动本地混合代理端口"),
+		fields,
+	)
+	fm.SubmitLabel = m.tr("Start Proxies (Ctrl+S)", "立即启动 (Ctrl+S)")
+	m.formModal = fm
+}
 
 func (m *AppModel) openBatchPoolWizard(sourceType string, sourceID int64, manualUIDs []string) {
 	if sourceType == "" {
@@ -829,6 +977,57 @@ func (m *AppModel) copyBindingChoice(b model.PortBinding, choiceID string) tea.C
 }
 
 // --- Pool, Binding & Export Commands ---
+
+func (m *AppModel) submitStartRegionalProxiesCmd(fm *components.FormModal) tea.Cmd {
+	c := m.client
+	ctx := m.ctx
+	subID, err := fm.Int64("sub_scope", 0)
+	if err != nil {
+		fm.ErrorMsg = err.Error()
+		return nil
+	}
+	startPort, err := fm.Int("start_port", m.nextFreePort(20000))
+	if err != nil || startPort <= 0 {
+		fm.ErrorMsg = m.tr("Start port must be a positive integer", "起始端口必须为正整数")
+		return nil
+	}
+	maxPerRegion, err := fm.Int("max_per_region", 0)
+	if err != nil || maxPerRegion < 0 {
+		fm.ErrorMsg = m.tr("Max per region must be >= 0", "每地区最大节点数必须 >= 0")
+		return nil
+	}
+	proto := nonEmpty(fm.String("protocol"), "mixed")
+	mode := nonEmpty(fm.String("mode"), "gateway")
+	req := model.RegionalLaunchRequest{
+		SubscriptionID: subID,
+		SyncFirst:      fm.Bool("sync_first"),
+		Mode:           mode,
+		Protocol:       proto,
+		Listen:         nonEmpty(fm.String("listen"), "127.0.0.1"),
+		StartPort:      startPort,
+		IncludeGlobal:  fm.Bool("include_global"),
+		AliveOnly:      fm.Bool("alive_only"),
+		MaxPerRegion:   maxPerRegion,
+		AuthMode:       nonEmpty(fm.String("auth_mode"), "none"),
+		AuthUsername:   fm.String("auth_user"),
+		AuthPassword:   fm.RawString("auth_pass"),
+		SyncMode:       "dynamic",
+		ExportCSVPath:  fm.String("export_csv"),
+	}
+	m.progress = components.ProgressState{
+		Active: true,
+		Label:  m.tr("Regional Proxies", "按地区启动代理"),
+		Detail: mode + "/" + proto,
+	}
+	discErr := m.daemonDisconnectedErr()
+	return func() tea.Msg {
+		if c == nil {
+			return regionalLaunchFinishedMsg{protocol: proto, err: discErr}
+		}
+		res, err := c.StartRegionalProxies(ctx, req)
+		return regionalLaunchFinishedMsg{res: res, protocol: proto, err: err}
+	}
+}
 
 func buildBatchPoolRequest(fm *components.FormModal) (model.ProxyPoolRequest, error) {
 	srcID, err := fm.Int64("source_id", 0)

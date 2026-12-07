@@ -94,6 +94,10 @@ func (s *Service) Run(ctx context.Context, req model.ProbeRequest) (*model.Probe
 	if mode == "exit-ip" {
 		mode = "exit_ip"
 	}
+	if len(req.BindingIDs) > 0 && (req.BindingID > 0 || req.PoolID > 0 || req.GroupID > 0 ||
+		req.All || len(req.NodeUIDs) > 0 || (mode != "verify" && mode != "exit_ip")) {
+		return nil, errors.New("probe: binding_ids must be the only target for verify or exit_ip")
+	}
 
 	settings, err := s.store.GetSettings()
 	if err != nil {
@@ -136,7 +140,7 @@ func (s *Service) Run(ctx context.Context, req model.ProbeRequest) (*model.Probe
 		return nil, err
 	}
 
-	if summary.Total > 0 && s.onStateChanged != nil {
+	if summary.Total > 0 && s.onStateChanged != nil && ctx.Err() == nil {
 		s.onStateChanged()
 	}
 	return summary, nil
@@ -270,7 +274,9 @@ func (s *Service) runVerifyProbe(
 
 		latencyMS, err := verifyBindingOnce(ctx, b, testURL, timeout)
 		if err != nil {
-			_ = s.store.UpdatePortBindingVerify(b.ID, "error", 0, now)
+			if ctx.Err() == nil {
+				_ = s.store.UpdatePortBindingVerify(b.ID, "error", 0, now)
+			}
 			return label, model.ProbeItemResult{
 				Target:  targetID,
 				Name:    label,
@@ -279,7 +285,9 @@ func (s *Service) runVerifyProbe(
 			}
 		}
 
-		_ = s.store.UpdatePortBindingVerify(b.ID, "ok", latencyMS, now)
+		if ctx.Err() == nil {
+			_ = s.store.UpdatePortBindingVerify(b.ID, "ok", latencyMS, now)
+		}
 		return label, model.ProbeItemResult{
 			Target:    targetID,
 			Name:      label,
@@ -329,7 +337,7 @@ func (s *Service) runExitIPProbe(
 			}
 		}
 
-		if task.nodeUID != "" {
+		if task.nodeUID != "" && ctx.Err() == nil {
 			_ = s.store.UpdateNodeExitIP(task.nodeUID, info.IP, info.Country, info.ASN, time.Now().Unix())
 		}
 		return task.name, model.ProbeItemResult{
@@ -392,6 +400,26 @@ func (s *Service) resolveTargetNodes(req model.ProbeRequest) ([]model.Node, erro
 }
 
 func (s *Service) resolveTargetBindings(req model.ProbeRequest) ([]model.PortBinding, error) {
+	if len(req.BindingIDs) > 0 {
+		selected := make(map[int64]bool, len(req.BindingIDs))
+		for _, id := range req.BindingIDs {
+			if id <= 0 {
+				return nil, errors.New("probe: binding_ids must contain positive IDs")
+			}
+			selected[id] = true
+		}
+		bindings, err := s.store.ListPortBindings(0)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]model.PortBinding, 0, len(selected))
+		for _, b := range bindings {
+			if b.Enabled && selected[b.ID] {
+				out = append(out, b)
+			}
+		}
+		return out, nil
+	}
 	if req.BindingID > 0 {
 		b, err := s.store.GetPortBinding(req.BindingID)
 		if err != nil {
@@ -468,7 +496,7 @@ func (s *Service) resolveExitIPTasks(req model.ProbeRequest) ([]exitIPTask, erro
 		return tasks, nil
 	}
 
-	// Binding-targeted exit IP probe (via BindingID, PoolID, or All).
+	// Binding-targeted exit IP probe.
 	bindings, err := s.resolveTargetBindings(req)
 	if err != nil {
 		return nil, err
@@ -478,27 +506,25 @@ func (s *Service) resolveExitIPTasks(req model.ProbeRequest) ([]exitIPTask, erro
 	seenNode := make(map[string]struct{})
 	for _, b := range bindings {
 		cp := b
-		if b.TargetType == "node" && b.TargetRef != "" {
-			// When probing a pool or all bindings, avoid probing the same node twice in dual pools.
-			if req.BindingID <= 0 {
-				if _, dup := seenNode[b.TargetRef]; dup {
-					continue
-				}
-				seenNode[b.TargetRef] = struct{}{}
-			}
-			tasks = append(tasks, exitIPTask{
-				target:  b.TargetRef,
-				name:    formatBindingLabel(b),
-				nodeUID: b.TargetRef,
-				binding: &cp,
-			})
-		} else {
-			tasks = append(tasks, exitIPTask{
-				target:  strconv.FormatInt(b.ID, 10),
-				name:    formatBindingLabel(b),
-				binding: &cp,
-			})
+		task := exitIPTask{
+			target:  strconv.FormatInt(b.ID, 10),
+			name:    formatBindingLabel(b),
+			binding: &cp,
 		}
+		if b.TargetType == "node" && b.TargetRef != "" {
+			task.nodeUID = b.TargetRef
+			if len(req.BindingIDs) == 0 {
+				task.target = b.TargetRef
+				// Pool-wide probes report one result per node even for dual pools.
+				if req.BindingID <= 0 {
+					if _, dup := seenNode[b.TargetRef]; dup {
+						continue
+					}
+					seenNode[b.TargetRef] = struct{}{}
+				}
+			}
+		}
+		tasks = append(tasks, task)
 	}
 	return tasks, nil
 }

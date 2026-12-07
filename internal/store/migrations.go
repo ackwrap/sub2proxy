@@ -164,6 +164,101 @@ var migrations = []migration{
 			`CREATE INDEX IF NOT EXISTS idx_sync_history_sub_started ON sync_history(subscription_id, started_at DESC);`,
 		},
 	},
+	{
+		version: 2,
+		name:    "subscription node membership",
+		stmts: []string{
+			`ALTER TABLE nodes RENAME TO nodes_v1;`,
+			`CREATE TABLE nodes (
+				uid                TEXT PRIMARY KEY,
+				custom_name        TEXT NOT NULL DEFAULT '',
+				name_overridden    INTEGER NOT NULL DEFAULT 0,
+				type               TEXT NOT NULL DEFAULT '',
+				server             TEXT NOT NULL DEFAULT '',
+				server_port        INTEGER NOT NULL DEFAULT 0,
+				raw                TEXT NOT NULL DEFAULT '',
+				raw_json           TEXT NOT NULL DEFAULT '',
+				unsupported_reason TEXT NOT NULL DEFAULT '',
+				enabled            INTEGER NOT NULL DEFAULT 1,
+				favorite           INTEGER NOT NULL DEFAULT 0,
+				status             TEXT NOT NULL DEFAULT 'unknown',
+				latency_ms         INTEGER NOT NULL DEFAULT 0,
+				last_tested_at     INTEGER NOT NULL DEFAULT 0,
+				exit_ip            TEXT NOT NULL DEFAULT '',
+				exit_country       TEXT NOT NULL DEFAULT '',
+				exit_asn           TEXT NOT NULL DEFAULT '',
+				exit_probed_at     INTEGER NOT NULL DEFAULT 0,
+				created_at         INTEGER NOT NULL DEFAULT 0,
+				updated_at         INTEGER NOT NULL DEFAULT 0
+			);`,
+			`INSERT INTO nodes (
+				uid, custom_name, name_overridden, type, server, server_port, raw, raw_json, unsupported_reason,
+				enabled, favorite, status, latency_ms, last_tested_at, exit_ip, exit_country, exit_asn,
+				exit_probed_at, created_at, updated_at
+			) SELECT uid, custom_name, name_overridden, type, server, server_port, raw, raw_json, unsupported_reason,
+				enabled, favorite, status, latency_ms, last_tested_at, exit_ip, exit_country, exit_asn,
+				exit_probed_at, created_at, updated_at FROM nodes_v1;`,
+			`CREATE TABLE subscription_nodes (
+				subscription_id INTEGER NOT NULL REFERENCES subscriptions(id) ON DELETE CASCADE,
+				node_uid        TEXT NOT NULL REFERENCES nodes(uid) ON DELETE CASCADE,
+				name            TEXT NOT NULL DEFAULT '',
+				PRIMARY KEY (subscription_id, node_uid)
+			);`,
+			`INSERT INTO subscription_nodes (subscription_id, node_uid, name)
+			 SELECT subscription_id, uid, name FROM nodes_v1;`,
+			`CREATE INDEX idx_subscription_nodes_uid ON subscription_nodes(node_uid, subscription_id);`,
+			`DROP TABLE nodes_v1;`,
+			`UPDATE subscriptions SET node_count = (SELECT COUNT(*) FROM subscription_nodes WHERE subscription_id = subscriptions.id);`,
+		},
+	},
+	{
+		version: 3,
+		name:    "port binding overrides",
+		stmts: []string{
+			`ALTER TABLE port_bindings ADD COLUMN slot_protocol TEXT NOT NULL DEFAULT '';`,
+			`UPDATE port_bindings SET slot_protocol = COALESCE(
+				(SELECT NULLIF(pp.protocol, 'dual') FROM proxy_pools pp WHERE pp.id = pool_id), protocol);`,
+			`CREATE TABLE port_binding_overrides (
+				pool_id       INTEGER NOT NULL REFERENCES proxy_pools(id) ON DELETE CASCADE,
+				target_type   TEXT NOT NULL,
+				target_ref    TEXT NOT NULL,
+				slot_protocol TEXT NOT NULL,
+				port          INTEGER,
+				protocol      TEXT,
+				listen        TEXT,
+				username      TEXT,
+				password      TEXT,
+				enabled       INTEGER,
+				removed       INTEGER NOT NULL DEFAULT 0,
+				PRIMARY KEY (pool_id, target_type, target_ref, slot_protocol)
+			);`,
+			`INSERT INTO port_binding_overrides (pool_id, target_type, target_ref, slot_protocol,
+				protocol, listen, enabled)
+			SELECT pb.pool_id, pb.target_type, pb.target_ref, pb.slot_protocol,
+				CASE WHEN pb.protocol <> pb.slot_protocol THEN pb.protocol END,
+				CASE WHEN pb.listen <> pp.listen THEN pb.listen END,
+				CASE WHEN pb.enabled <> pp.enabled THEN pb.enabled END
+			FROM port_bindings pb JOIN proxy_pools pp ON pp.id = pb.pool_id
+			WHERE pb.protocol <> pb.slot_protocol OR pb.listen <> pp.listen OR pb.enabled <> pp.enabled
+			ON CONFLICT DO NOTHING;`,
+		},
+	},
+	{
+		version: 4,
+		name:    "regional launch ownership and safer notice filter",
+		stmts: []string{
+			`ALTER TABLE node_groups ADD COLUMN regional_subscription_id INTEGER REFERENCES subscriptions(id);`,
+			`ALTER TABLE node_groups ADD COLUMN regional_template TEXT NOT NULL DEFAULT '';`,
+			`CREATE UNIQUE INDEX idx_regional_group ON node_groups(COALESCE(regional_subscription_id, 0), regional_template)
+			 WHERE regional_template <> '';`,
+			`ALTER TABLE proxy_pools ADD COLUMN regional_managed INTEGER NOT NULL DEFAULT 0;`,
+			`CREATE UNIQUE INDEX idx_regional_pool ON proxy_pools(source_id, kind)
+			 WHERE regional_managed = 1 AND source_type = 'group';`,
+			// An empty value selects the current built-in default; user patterns are kept.
+			`UPDATE settings SET value = '' WHERE key = 'builtin_junk_regex' AND value =
+			'(?i)(剩余流量|剩余|套餐到期|到期|过期|距离下次|重置|流量|官网|网址|域名|防失联|失联|公告|通知|客服|续费|充值|邀请|返利|群组|电报|频道|教程|更新订阅|订阅更新|禁止|说明|欢迎|试用|测试节点|维护中|故障|暂不可用|已下线|\b(traffic|expire|expired|remaining|reset\s*day|website|official|notice|announcement|support|telegram|tg\s*group|channel|renew|recharge|invite|tutorial|update\s*sub|maintenance|offline|invalid)\b)';`,
+		},
+	},
 }
 
 func (s *Store) migrate() error {

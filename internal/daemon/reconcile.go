@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -15,6 +16,12 @@ import (
 )
 
 const reconcileDebounceDelay = 250 * time.Millisecond
+
+type coreCandidate struct {
+	config   []byte
+	bindings []model.PortBinding
+	meta     core.ConfigMeta
+}
 
 // ScheduleReconcile debounces reconciliation requests (250ms window) so bursts of
 // mutations coalesce into a single core reload and auto-export pass.
@@ -50,37 +57,68 @@ func (d *Daemon) stopReconciler() {
 // sing-box config, starts/reloads the core, executes auto-sync export targets, and broadcasts
 // live state events.
 func (d *Daemon) ReconcileNow() error {
+	_, err := d.reconcile(d.baseCtx())
+	return err
+}
+
+func (d *Daemon) reconcile(ctx context.Context) ([]model.PortBinding, error) {
 	d.reconcileMu.Lock()
 	defer d.reconcileMu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if d.isStopping() {
-		return nil
+		return nil, nil
 	}
 
 	// Step 1: Reconcile dynamic proxy pools (suppress redundant re-scheduling).
 	d.inDynamicReconcile.Store(true)
-	dynErr := d.poolSvc.ReconcileDynamicPools()
+	dynErr := d.poolSvc.ReconcileDynamicPoolsContext(ctx)
 	d.inDynamicReconcile.Store(false)
 	if dynErr != nil {
 		d.logf("app", "warn", "reconcile", "dynamic pool reconciliation warning: %v", dynErr)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	// Step 2: Gather state and build core.ConfigInput.
 	settings, err := d.store.GetSettings()
 	if err != nil {
-		return fmt.Errorf("daemon: load settings for reconcile: %w", err)
+		return nil, fmt.Errorf("daemon: load settings for reconcile: %w", err)
 	}
+	candidate, err := d.buildCoreCandidate(settings)
+	if err == nil {
+		err = d.applyCoreCandidate(ctx, candidate, nil, nil)
+	}
+	if err != nil {
+		d.logf("app", "error", "reconcile", "apply core configuration failed: %s", core.RedactMessage(err.Error()))
+		d.broadcastCoreState()
+		return nil, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	d.runAutoExports(ctx)
+	d.broadcastCoreState()
+	d.broadcastPoolUpdated(len(candidate.bindings))
+	return candidate.bindings, nil
+}
+
+func (d *Daemon) buildCoreCandidate(settings model.Settings) (coreCandidate, error) {
 	nodes, err := d.store.ListNodes(model.NodeFilter{})
 	if err != nil {
-		return fmt.Errorf("daemon: list nodes for reconcile: %w", err)
+		return coreCandidate{}, fmt.Errorf("daemon: list nodes for reconcile: %w", err)
 	}
 	groups, err := d.store.ListNodeGroups()
 	if err != nil {
-		return fmt.Errorf("daemon: list groups for reconcile: %w", err)
+		return coreCandidate{}, fmt.Errorf("daemon: list groups for reconcile: %w", err)
 	}
 	bindings, err := d.store.ListPortBindings(0)
 	if err != nil {
-		return fmt.Errorf("daemon: list bindings for reconcile: %w", err)
+		return coreCandidate{}, fmt.Errorf("daemon: list bindings for reconcile: %w", err)
 	}
 
 	groupSpecs := make([]core.GroupBuildSpec, 0, len(groups))
@@ -99,11 +137,18 @@ func (d *Daemon) ReconcileNow() error {
 		})
 	}
 
-	clashAddr, err := allocateClashAPIAddr(bindings, d.coreMgr.ClashAPIAddr())
-	if err != nil {
-		return fmt.Errorf("daemon: allocate clash api address: %w", err)
+	clashAddr, clashSecret := "", ""
+	if d.coreMgr.IsRunning() {
+		clashAddr = d.coreMgr.ClashAPIAddr()
+		clashSecret = d.coreMgr.ClashAPISecret()
 	}
-	clashSecret := core.GenerateSecret(16)
+	if clashAddr == "" || hasBindingOnAddress(bindings, clashAddr) {
+		clashAddr, err = allocateClashAPIAddr(bindings, clashAddr)
+		if err != nil {
+			return coreCandidate{}, fmt.Errorf("daemon: allocate clash api address: %w", err)
+		}
+		clashSecret = core.GenerateSecret(16)
+	}
 
 	embeddedMode := !strings.EqualFold(strings.TrimSpace(settings.EngineMode), "external")
 	cfgInput := core.ConfigInput{
@@ -116,50 +161,76 @@ func (d *Daemon) ReconcileNow() error {
 		EmbeddedMode:   embeddedMode,
 	}
 
-	// Step 3: Generate candidate config, write to disk, validate & Start/Reload core.
 	cfgJSON, meta, err := core.GenerateConfig(cfgInput)
 	if err != nil {
-		d.logf("app", "error", "reconcile", "generate sing-box config failed: %v", err)
-		d.broadcastCoreState()
+		return coreCandidate{}, err
+	}
+	return coreCandidate{config: cfgJSON, bindings: bindings, meta: meta}, nil
+}
+
+func (d *Daemon) applyCoreCandidate(ctx context.Context, candidate coreCandidate, replacement core.Engine, commit func() error) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for _, warn := range meta.Warnings {
-		d.logf("app", "warn", "core", "%s", warn)
+	changed := replacement != nil || !d.coreMgr.IsRunning() ||
+		!bytes.Equal(candidate.config, d.coreMgr.ActiveConfig())
+	if changed {
+		for _, warn := range candidate.meta.Warnings {
+			d.logf("app", "warn", "core", "%s", warn)
+		}
+		if err := writeFileAtomic(d.paths.CandidateConfigPath(), candidate.config, 0o600); err != nil {
+			d.logf("app", "warn", "reconcile", "write candidate config failed: %v", err)
+		}
 	}
 
-	if err := writeFileAtomic(d.paths.CandidateConfigPath(), cfgJSON, 0o600); err != nil {
-		d.logf("app", "warn", "reconcile", "write candidate config failed: %v", err)
-	}
-
-	reloadCtx, cancel := context.WithTimeout(d.baseCtx(), 15*time.Second)
+	reloadCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-
-	if err := d.coreMgr.Reload(reloadCtx, cfgJSON); err != nil {
-		redacted := core.RedactConfigError(err.Error(), cfgJSON)
-		d.logf("app", "error", "reconcile", "core reload failed (preserving previous instance): %s", redacted)
-		d.broadcastCoreState()
-		return fmt.Errorf("%s", redacted)
+	d.bindingMu.Lock()
+	if err := d.coreMgr.ApplyConfig(reloadCtx, candidate.config, replacement, commit); err != nil {
+		d.bindingMu.Unlock()
+		message := core.RedactConfigError(err.Error(), candidate.config)
+		if ctxErr := reloadCtx.Err(); ctxErr != nil {
+			return fmt.Errorf("%w: %s", ctxErr, message)
+		}
+		return fmt.Errorf("%s", message)
 	}
 
-	if err := writeFileAtomic(d.paths.CoreConfigPath(), cfgJSON, 0o600); err != nil {
-		d.logf("app", "warn", "reconcile", "write active config failed: %v", err)
+	active := make(map[int64]model.PortBinding, len(candidate.meta.InboundTags))
+	for _, binding := range candidate.bindings {
+		if _, exists := candidate.meta.InboundTags[binding.ID]; exists {
+			active[binding.ID] = binding
+		}
 	}
+	d.activeBindings = active
+	d.bindingMu.Unlock()
 
-	// Notify traffic monitor so it re-subscribes to the freshly started/reloaded Clash API.
-	d.wakeTrafficMonitor()
-
-	// Step 4: Execute all auto_sync export targets.
-	d.RunAutoExports()
-
-	// Step 5: Broadcast core.state and pool.updated events.
-	d.broadcastCoreState()
-	d.broadcastPoolUpdated(len(bindings))
+	if changed {
+		if err := writeFileAtomic(d.paths.CoreConfigPath(), candidate.config, 0o600); err != nil {
+			d.logf("app", "warn", "reconcile", "write active config failed: %v", err)
+		}
+		d.wakeTrafficMonitor()
+	}
 	return nil
+}
+
+func hasBindingOnAddress(bindings []model.PortBinding, addr string) bool {
+	_, rawPort, _ := net.SplitHostPort(addr)
+	port, _ := strconv.Atoi(rawPort)
+	for _, binding := range bindings {
+		if binding.Enabled && binding.Port == port {
+			return true
+		}
+	}
+	return false
 }
 
 // RunAutoExports runs all export targets marked with auto_sync == true.
 func (d *Daemon) RunAutoExports() {
-	if d.isStopping() {
+	d.runAutoExports(d.baseCtx())
+}
+
+func (d *Daemon) runAutoExports(ctx context.Context) {
+	if d.isStopping() || ctx.Err() != nil {
 		return
 	}
 	targets, err := d.store.ListExportTargets()
@@ -168,10 +239,13 @@ func (d *Daemon) RunAutoExports() {
 		return
 	}
 	for _, t := range targets {
+		if ctx.Err() != nil {
+			return
+		}
 		if !t.AutoSync || strings.TrimSpace(t.FilePath) == "" {
 			continue
 		}
-		if _, err := d.runSingleExportTarget(t); err != nil {
+		if _, err := d.runSingleExportTarget(ctx, t); err != nil {
 			d.logf("app", "error", "export", "auto-export target %q (id=%d) failed: %v", t.Name, t.ID, err)
 		}
 	}

@@ -152,7 +152,9 @@ func main() {
 
 ## 2. Consuming the Local Read-Only HTTP Feed API
 
-When `Feed API` is enabled in `sub2proxy` settings (default listen: `127.0.0.1:18080`), external tools can fetch live proxy lists over HTTP with zero disk I/O:
+When `Feed API` is enabled in `sub2proxy` settings, tools on the same machine can fetch live proxy lists over HTTP. The default address is `127.0.0.1:38470`; the Feed only accepts loopback listen addresses and loopback request hosts. Proxy listeners have their own separate listen settings.
+
+Feed responses and `--alive-only` exports list bindings loaded by the running core. A group gateway must also pass end-to-end verification to appear with `--alive-only` or `alive=1`. Without `--alive-only`, the CLI export can include configured bindings that have yet to be loaded.
 
 | Endpoint | Description |
 | --- | --- |
@@ -165,13 +167,13 @@ When `Feed API` is enabled in `sub2proxy` settings (default listen: `127.0.0.1:1
 
 ```bash
 # Fetch alive Japanese proxies as CSV
-curl -fsSL "http://127.0.0.1:18080/proxies.csv?group=%E6%97%A5%E6%9C%AC%E8%8A%82%E7%82%B9&alive=1"
+curl -fsSL "http://127.0.0.1:38470/proxies.csv?group=%E6%97%A5%E6%9C%AC%E8%8A%82%E7%82%B9&alive=1"
 
 # Fetch structured JSON feed
-curl -fsSL "http://127.0.0.1:18080/proxies.json?alive=1" | jq '.entries[] | {port, node_name, exit_ip, country}'
+curl -fsSL "http://127.0.0.1:38470/proxies.json?alive=1" | jq '.entries[] | {port, node_name, exit_ip, country}'
 
 # Fetch plain SOCKS5 URL list
-curl -fsSL "http://127.0.0.1:18080/proxies.txt?scheme=socks5&alive=1"
+curl -fsSL "http://127.0.0.1:38470/proxies.txt?scheme=socks5&alive=1"
 ```
 
 ### Python Feed Consumer
@@ -179,7 +181,7 @@ curl -fsSL "http://127.0.0.1:18080/proxies.txt?scheme=socks5&alive=1"
 ```python
 import requests
 
-feed = requests.get("http://127.0.0.1:18080/proxies.json", params={"alive": "1"}, timeout=5).json()
+feed = requests.get("http://127.0.0.1:38470/proxies.json", params={"alive": "1"}, timeout=5).json()
 for entry in feed["entries"]:
     print(entry["port"], entry["protocol"], entry["http_url"], entry["exit_ip"], entry["country"])
 ```
@@ -241,6 +243,19 @@ sub2proxy quick "https://example.com/subscription" \
   --probe-exit-ip \
   --export-csv ./proxies.csv
 ```
+
+To launch only one subscription's regional gateways:
+
+```bash
+sub2proxy pool start-regions \
+  --sub "$SUB_ID" \
+  --mode gateway \
+  --auth random \
+  --alive-only \
+  --export-csv ./regional.csv
+```
+
+`quick --by-region` creates the same managed groups and pools for its subscription. Re-running a regional launch updates those pools' settings while keeping their sticky ports. Manually created pools are independent. `--alive-only` verifies the gateways before listing or exporting them, and any requested exit IP probe and CSV export are scoped to this launch's active bindings. Cancellation stops subsequent stages; previously saved groups and pools remain available for inspection or retry.
 
 ---
 

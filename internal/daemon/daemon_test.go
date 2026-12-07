@@ -145,6 +145,113 @@ func TestDaemonSingleInstanceLockAndDiscovery(t *testing.T) {
 	}
 }
 
+func TestSettingsFailuresKeepWorkingCoreAndFeed(t *testing.T) {
+	d, err := New(Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop()
+	rt := d.RuntimeInfo()
+	client := control.NewClient(rt.ControlAddr, rt.Token)
+	settings, err := client.GetSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings.FeedAPIEnabled, settings.FeedAPIListen = true, "127.0.0.1:0"
+	settings, err = client.SaveSettings(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldCore := string(d.coreMgr.ActiveConfig())
+	oldFeed := d.feedServer.ListenAddr()
+	if oldCore == "" || oldFeed == "" {
+		t.Fatal("test requires an active core and feed")
+	}
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+
+	for _, tc := range []struct{ listen, mode, bin string }{
+		{listen: "0.0.0.0:0", mode: "embedded"},
+		{listen: occupied.Addr().String(), mode: "embedded"},
+		{listen: "localhost:0", mode: "external", bin: filepath.Join(t.TempDir(), "missing-sing-box")},
+	} {
+		request := settings
+		request.FeedAPIListen, request.EngineMode, request.ExternalSingboxBin = tc.listen, tc.mode, tc.bin
+		if _, err := client.SaveSettings(request); err == nil {
+			t.Fatalf("invalid settings were accepted: %+v", tc)
+		}
+		got, err := client.GetSettings()
+		if err != nil || got != settings {
+			t.Fatalf("failed save changed stored settings: %+v, %v", got, err)
+		}
+		if !d.coreMgr.IsRunning() || string(d.coreMgr.ActiveConfig()) != oldCore || d.feedServer.ListenAddr() != oldFeed {
+			t.Fatal("failed save disrupted the working core or feed")
+		}
+	}
+	feedClient := &http.Client{Timeout: 5 * time.Second}
+	response, err := feedClient.Get("http://" + oldFeed + "/proxies.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("old feed returned HTTP %d", response.StatusCode)
+	}
+	invalid := settings
+	invalid.BuiltinJunkRegex = "["
+	if _, err := client.SaveSettings(invalid); err == nil || !strings.Contains(err.Error(), "invalid builtin_junk_regex") {
+		t.Fatalf("invalid filter was accepted: %v", err)
+	}
+	if stored, err := client.GetSettings(); err != nil || stored.BuiltinJunkRegex != settings.BuiltinJunkRegex {
+		t.Fatalf("invalid filter changed stored settings: %+v, %v", stored, err)
+	}
+	settings.FeedAPIEnabled = false
+	if _, err := client.SaveSettings(settings); err != nil || d.feedServer.IsRunning() {
+		t.Fatalf("failed to disable the feed: %v", err)
+	}
+}
+
+func TestReconcileSkipsUnchangedCoreAndDoesNotExportUnloadedGateway(t *testing.T) {
+	d, err := New(Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Stop()
+	if err := d.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	logs, err := d.ListLogs("", "core reloaded (", 0)
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("unchanged config restarted core; log entries: %+v, %v", logs, err)
+	}
+	group, err := d.CreateGroup(model.NodeGroupRequest{Name: "empty", Type: "selector"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := d.CreatePool(model.ProxyPoolRequest{
+		Name: "gateway", Kind: "group_gateway", SourceID: group.ID, FixedPort: pickFreeStartPort(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := d.Export(model.ExportRequest{Format: "json", ScopePoolID: pool.ID, AliveOnly: true})
+	if err != nil || got.RowCount != 0 {
+		t.Fatalf("unloaded gateway was exported: %+v, %v", got, err)
+	}
+}
+
 func TestDaemonFullWorkflowEndToEnd(t *testing.T) {
 	dataDir := t.TempDir()
 	p, err := paths.Resolve(dataDir)
@@ -201,12 +308,12 @@ func TestDaemonFullWorkflowEndToEnd(t *testing.T) {
 		t.Fatalf("EncodeNodeURI failed: uri=%q err=%v", uri, err)
 	}
 
-	// 2. AutoGroup.
+	// 2. AutoGroup (may already be populated by AutoGroupOnSync during ImportManual).
 	agRes, err := client.AutoGroup(model.AutoGroupRequest{})
 	if err != nil {
 		t.Fatalf("AutoGroup: %v", err)
 	}
-	if agRes.Created < 4 {
+	if agRes.Created+agRes.Skipped < 4 {
 		t.Fatalf("expected at least 4 auto groups (HK, JP, 自动选择, 全部节点), got %+v", agRes)
 	}
 
@@ -586,4 +693,90 @@ func pickFreeStartPort(t *testing.T) int {
 	}
 	t.Fatal("failed to allocate two consecutive free loopback ports")
 	return 0
+}
+
+func TestAutoGroupOnSyncToggleAndGroupUpdatedEvent(t *testing.T) {
+	d, err := New(Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("New daemon: %v", err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatalf("Start daemon: %v", err)
+	}
+	defer func() { _ = d.Stop() }()
+
+	rt := d.RuntimeInfo()
+	client := control.NewClient(rt.ControlAddr, rt.Token)
+
+	// 1. Disable AutoGroupOnSync -> importing nodes should not auto-create groups.
+	settings, err := client.GetSettings()
+	if err != nil {
+		t.Fatalf("GetSettings: %v", err)
+	}
+	if !settings.AutoGroupOnSync {
+		t.Fatalf("expected AutoGroupOnSync to default to true")
+	}
+	settings.AutoGroupOnSync = false
+	if _, err := client.SaveSettings(settings); err != nil {
+		t.Fatalf("SaveSettings(AutoGroupOnSync=false): %v", err)
+	}
+
+	if _, err := client.ImportManual(model.ManualImportRequest{
+		Name:    "manual-no-autogroup",
+		Content: "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQx@198.51.100.20:8388#HK-01\n",
+	}); err != nil {
+		t.Fatalf("ImportManual (disabled auto-group): %v", err)
+	}
+	groups, err := client.ListGroups()
+	if err != nil {
+		t.Fatalf("ListGroups: %v", err)
+	}
+	if len(groups) != 0 {
+		t.Fatalf("expected 0 groups when AutoGroupOnSync=false, got %d", len(groups))
+	}
+
+	// 2. Re-enable AutoGroupOnSync -> importing a JP node auto-creates groups and emits group.updated.
+	settings.AutoGroupOnSync = true
+	if _, err := client.SaveSettings(settings); err != nil {
+		t.Fatalf("SaveSettings(AutoGroupOnSync=true): %v", err)
+	}
+
+	evCtx, evCancel := context.WithCancel(context.Background())
+	defer evCancel()
+	eventsCh, _ := client.SubscribeEvents(evCtx)
+
+	if _, err := client.ImportManual(model.ManualImportRequest{
+		Name:    "manual-with-autogroup",
+		Content: "ss://YWVzLTI1Ni1nY206cGFzc3dvcmQy@198.51.100.21:8389#JP-01\n",
+	}); err != nil {
+		t.Fatalf("ImportManual (enabled auto-group): %v", err)
+	}
+
+	groups, err = client.ListGroups()
+	if err != nil {
+		t.Fatalf("ListGroups after auto-group: %v", err)
+	}
+	if len(groups) < 4 {
+		t.Fatalf("expected at least 4 auto-created groups (HK, JP, 自动选择, 全部节点), got %d: %+v", len(groups), groups)
+	}
+
+	sawGroupUpdated := false
+	deadline := time.After(1 * time.Second)
+	for !sawGroupUpdated {
+		select {
+		case evt, ok := <-eventsCh:
+			if !ok {
+				goto doneWait
+			}
+			if evt.Type == "group.updated" {
+				sawGroupUpdated = true
+			}
+		case <-deadline:
+			goto doneWait
+		}
+	}
+doneWait:
+	if !sawGroupUpdated {
+		t.Fatalf("expected group.updated WebSocket event when AutoGroupOnSync creates groups")
+	}
 }

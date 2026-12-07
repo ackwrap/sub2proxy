@@ -493,6 +493,17 @@ func (c *Client) PreviewPool(req model.ProxyPoolRequest) (*model.PoolPreviewResu
 	return &out, nil
 }
 
+func (c *Client) StartRegionalProxies(ctx context.Context, req model.RegionalLaunchRequest) (*model.RegionalLaunchResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var out model.RegionalLaunchResult
+	if err := c.doWithClient(ctx, c.rawClient, http.MethodPost, "/api/v1/pools/start-regions", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 func (c *Client) ListBindings(poolID int64) ([]model.PortBinding, error) {
 	var path string
 	if poolID > 0 {

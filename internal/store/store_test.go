@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -27,6 +28,78 @@ func boolPtr(v bool) *bool    { return &v }
 func intPtr(v int) *int       { return &v }
 func int64Ptr(v int64) *int64 { return &v }
 func strPtr(v string) *string { return &v }
+
+func TestUpgradePreservesNodesAndSupportsSharedMembership(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v1.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT, applied_at INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	legacy := &Store{db: db}
+	if err := legacy.applyMigration(migrations[0]); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		`INSERT INTO subscriptions (id, name, created_at, updated_at) VALUES (1, 'first', 1, 1), (2, 'second', 1, 1)`,
+		`INSERT INTO nodes (uid, subscription_id, name, custom_name, name_overridden, favorite, status,
+			latency_ms, created_at, updated_at)
+		 VALUES ('same', 1, 'Original', 'Renamed', 1, 1, 'alive', 42, 1, 1)`,
+		`INSERT INTO proxy_pools (id, name, source_type, source_id, created_at, updated_at)
+		 VALUES (1, 'old pool', 'subscription', 1, 1, 1)`,
+		`INSERT INTO port_bindings (id, pool_id, port, target_ref, created_at, updated_at)
+		 VALUES (1, 1, 28800, 'same', 1, 1)`,
+	} {
+		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	node, err := st.GetNode("same")
+	if err != nil || node.SubscriptionID != 1 || node.DisplayName() != "Renamed" || !node.Favorite ||
+		node.LatencyMS != 42 || len(node.BoundPorts) != 1 || node.BoundPorts[0] != 28800 {
+		t.Fatalf("legacy node or binding was not preserved: %+v, %v", node, err)
+	}
+	binding, err := st.GetPortBinding(1)
+	if err != nil || binding.SlotProtocol != "mixed" || binding.SubscriptionName != "first" {
+		t.Fatalf("legacy binding was not migrated: %+v, %v", binding, err)
+	}
+	if _, _, err := st.ReplaceSubscriptionNodes(2, []model.ParsedNode{{UID: "same", Name: "Second alias"}}); err != nil {
+		t.Fatal(err)
+	}
+	for id, wantName := range map[int64]string{1: "Original", 2: "Second alias"} {
+		nodes, err := st.ListNodesBySubscription(id)
+		if err != nil || len(nodes) != 1 || nodes[0].Name != wantName || len(nodes[0].Subscriptions) != 2 {
+			t.Fatalf("subscription %d lost its membership or alias: %+v, %v", id, nodes, err)
+		}
+	}
+	if _, _, err := st.ReplaceSubscriptionNodes(2, nil); err != nil {
+		t.Fatal(err)
+	}
+	if node, err := st.GetNode("same"); err != nil || node.SubscriptionID != 1 {
+		t.Fatalf("removing a membership removed the shared node: %+v, %v", node, err)
+	}
+	if _, _, err := st.ReplaceSubscriptionNodes(2, []model.ParsedNode{{UID: "same", Name: "Second alias"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteSubscription(1); err != nil {
+		t.Fatal(err)
+	}
+	if node, err := st.GetNode("same"); err != nil || node.SubscriptionID != 2 || !node.Favorite {
+		t.Fatalf("deleting a subscription removed the shared node state: %+v, %v", node, err)
+	}
+}
 
 func TestOpenCloseAndIdempotentMigrations(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "nested", "sub2proxy.db")
@@ -71,6 +144,52 @@ func TestOpenCloseAndIdempotentMigrations(t *testing.T) {
 	}
 	if migCount != len(migrations) {
 		t.Fatalf("schema_migrations count = %d, want %d", migCount, len(migrations))
+	}
+}
+
+func TestUpgradeRegionalLaunchMigratesOnlyTheOldDefaultJunkRegex(t *testing.T) {
+	const oldDefault = `(?i)(剩余流量|剩余|套餐到期|到期|过期|距离下次|重置|流量|官网|网址|域名|防失联|失联|公告|通知|客服|续费|充值|邀请|返利|群组|电报|频道|教程|更新订阅|订阅更新|禁止|说明|欢迎|试用|测试节点|维护中|故障|暂不可用|已下线|\b(traffic|expire|expired|remaining|reset\s*day|website|official|notice|announcement|support|telegram|tg\s*group|channel|renew|recharge|invite|tutorial|update\s*sub|maintenance|offline|invalid)\b)`
+	const customPattern = `^Do not import:`
+	for _, tc := range []struct{ name, old, want string }{
+		{"old default", oldDefault, ""},
+		{"custom pattern", customPattern, customPattern},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "v3.db")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.Exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT, applied_at INTEGER)`); err != nil {
+				t.Fatal(err)
+			}
+			legacy := &Store{db: db}
+			for _, m := range migrations {
+				if m.version > 3 {
+					break
+				}
+				if err := legacy.applyMigration(m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := legacy.SaveSettings(model.Settings{BuiltinJunkFilter: true, BuiltinJunkRegex: tc.old}); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			st, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			settings, err := st.GetSettings()
+			if err != nil || !settings.BuiltinJunkFilter || settings.BuiltinJunkRegex != tc.want {
+				t.Fatalf("migrated regex = %q, filter = %v, error = %v; want %q with filter enabled",
+					settings.BuiltinJunkRegex, settings.BuiltinJunkFilter, err, tc.want)
+			}
+		})
 	}
 }
 

@@ -211,6 +211,7 @@ func (s *Server) buildHandler() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/pools/{id}", s.handleDeletePool)
 	mux.HandleFunc("POST /api/v1/pools/{id}/rebuild", s.handleRebuildPool)
 	mux.HandleFunc("POST /api/v1/pools/preview", s.handlePreviewPool)
+	mux.HandleFunc("POST /api/v1/pools/start-regions", s.handleStartRegionalProxies)
 	mux.HandleFunc("GET /api/v1/pools/{id}/bindings", s.handleListPoolBindings)
 	mux.HandleFunc("GET /api/v1/bindings", s.handleListBindings)
 	mux.HandleFunc("PATCH /api/v1/bindings/{id}", s.handleUpdateBinding)
@@ -861,6 +862,20 @@ func (s *Server) handlePreviewPool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.backend.PreviewPool(req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleStartRegionalProxies(w http.ResponseWriter, r *http.Request) {
+	var req model.RegionalLaunchRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	res, err := s.backend.StartRegionalProxies(r.Context(), req)
 	if err != nil {
 		writeError(w, err)
 		return

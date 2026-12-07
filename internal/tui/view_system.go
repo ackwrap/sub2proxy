@@ -52,9 +52,27 @@ func (m *AppModel) settingsRows() []settingRow {
 		{key: "exit_ip_url", label: m.tr("Exit IP Geo URL", "出口 IP 归属 API"), value: s.ExitIPURL, hint: m.tr("Exit IP / Country / ASN API", "探测出口 IP / 国家 / ASN 接口")},
 		{key: "health_check_interval_sec", label: m.tr("Health Watchdog (s)", "健康巡检周期 (秒)"), value: strconv.Itoa(s.HealthCheckIntervalSec), hint: m.tr("0 = disabled", "0 = 关闭自动巡检")},
 		{key: "feed_api_enabled", label: m.tr("HTTP Feed API", "本地 HTTP Feed 接口"), value: m.fmtBoolOnOff(s.FeedAPIEnabled), hint: m.tr("Read-only /proxies.csv / .json", "只读 /proxies.csv / .json")},
-		{key: "feed_api_listen", label: m.tr("Feed API Listen", "Feed 接口监听"), value: nonEmpty(s.FeedAPIListen, "127.0.0.1:18080"), hint: m.tr("Loopback bind address", "本地回环监听地址")},
+		{key: "feed_api_listen", label: m.tr("Feed API Listen", "Feed 接口监听"), value: nonEmpty(s.FeedAPIListen, "127.0.0.1:38470"), hint: m.tr("Loopback bind address", "本地回环监听地址")},
 		{key: "tui_quit_behavior", label: m.tr("TUI Quit Behavior", "TUI 退出行为"), value: nonEmpty(s.TUIQuitBehavior, "ask"), hint: m.tr("ask / detach / stop", "ask (询问) / detach (分离) / stop (停止)")},
 		{key: "bypass_lan", label: m.tr("Bypass LAN", "绕过局域网直连"), value: m.fmtBoolOnOff(s.BypassLAN), hint: m.tr("Direct route for private IPs", "私网地址直连不走代理")},
+		{
+			key:   "builtin_junk_filter",
+			label: m.tr("Built-in Junk Filter", "内置垃圾节点过滤"),
+			value: m.fmtBoolOnOff(s.BuiltinJunkFilter),
+			hint:  m.tr("Filter quota/expiry/ad nodes automatically", "自动过滤剩余流量/到期/官网/公告等节点"),
+		},
+		{
+			key:   "builtin_junk_regex",
+			label: m.tr("Built-in Junk Regex", "内置垃圾过滤正则"),
+			value: Truncate(nonEmpty(s.BuiltinJunkRegex, m.tr("(default)", "(默认)")), 24),
+			hint:  m.tr("Regex matched against node names", "按节点名称匹配的内置过滤正则"),
+		},
+		{
+			key:   "auto_group_on_sync",
+			label: m.tr("Auto-Group on Sync", "同步自动按地区分组"),
+			value: m.fmtBoolOnOff(s.AutoGroupOnSync),
+			hint:  m.tr("Create regional groups after subscription sync", "订阅同步或导入后自动按地区建组"),
+		},
 	}
 }
 
@@ -590,6 +608,12 @@ func (m *AppModel) quickEditSetting(key string) (tea.Model, tea.Cmd) {
 	case "bypass_lan":
 		s.BypassLAN = !s.BypassLAN
 		return m, m.saveSettingsCmd(s, false)
+	case "builtin_junk_filter":
+		s.BuiltinJunkFilter = !s.BuiltinJunkFilter
+		return m, m.saveSettingsCmd(s, false)
+	case "auto_group_on_sync":
+		s.AutoGroupOnSync = !s.AutoGroupOnSync
+		return m, m.saveSettingsCmd(s, false)
 	case "engine_mode":
 		if s.EngineMode == "external" {
 			s.EngineMode = "embedded"
@@ -646,11 +670,19 @@ func (m *AppModel) quickEditSetting(key string) (tea.Model, tea.Cmd) {
 			curVal = strconv.Itoa(s.HealthCheckIntervalSec)
 		case "feed_api_listen":
 			curVal = s.FeedAPIListen
+		case "builtin_junk_regex":
+			curVal = s.BuiltinJunkRegex
+		}
+		placeholder := ""
+		subtitle := m.tr("Press Ctrl+S or Enter on Save to apply", "按 Ctrl+S 或在保存按钮上按 Enter 应用")
+		if key == "builtin_junk_regex" {
+			placeholder = m.tr("Leave empty to reset to built-in default regex", "留空保存将恢复默认内置正则")
+			subtitle = m.tr("Customize Go regexp matched against node names (leave empty to reset to default)", "自定义按节点名称匹配的正则（留空保存恢复默认正则）")
 		}
 		fields := []*components.FormField{
-			{Key: "value", Label: label, Kind: components.FieldText, Value: curVal},
+			{Key: "value", Label: label, Kind: components.FieldText, Value: curVal, Placeholder: placeholder},
 		}
-		fm := m.newFormModal("settings.single", m.tr("Edit Setting: ", "编辑设置: ")+label, m.tr("Press Ctrl+S or Enter on Save to apply", "按 Ctrl+S 或在保存按钮上按 Enter 应用"), fields)
+		fm := m.newFormModal("settings.single", m.tr("Edit Setting: ", "编辑设置: ")+label, subtitle, fields)
 		fm.Payload = key
 		m.formModal = fm
 		return m, nil
@@ -705,13 +737,16 @@ func (m *AppModel) openSettingsFormModal() {
 		{Key: "exit_ip_url", Label: m.tr("Exit IP Geo URL", "出口 IP 归属 API"), Kind: components.FieldText, Value: s.ExitIPURL},
 		{Key: "health_check_interval_sec", Label: m.tr("Health Watchdog (s)", "健康巡检周期 (秒)"), Kind: components.FieldText, Value: strconv.Itoa(s.HealthCheckIntervalSec)},
 		{Key: "feed_api_enabled", Label: m.tr("Enable Feed API", "启用 Feed 接口"), Kind: components.FieldToggle, BoolValue: s.FeedAPIEnabled},
-		{Key: "feed_api_listen", Label: m.tr("Feed API Listen", "Feed 接口监听"), Kind: components.FieldText, Value: nonEmpty(s.FeedAPIListen, "127.0.0.1:18080")},
+		{Key: "feed_api_listen", Label: m.tr("Feed API Listen", "Feed 接口监听"), Kind: components.FieldText, Value: nonEmpty(s.FeedAPIListen, "127.0.0.1:38470")},
 		{Key: "tui_quit_behavior", Label: m.tr("TUI Quit Behavior", "TUI 退出行为"), Kind: components.FieldSelect, Value: nonEmpty(s.TUIQuitBehavior, "ask"), Options: []components.SelectOption{
 			{Label: m.tr("ask (Show Detach/Stop modal)", "ask (弹出分离/停止确认框)"), Value: "ask"},
 			{Label: m.tr("detach (Detach immediately)", "detach (直接分离保持后台运行)"), Value: "detach"},
 			{Label: m.tr("stop (Stop daemon on quit)", "stop (退出时停止守护进程)"), Value: "stop"},
 		}},
 		{Key: "bypass_lan", Label: m.tr("Bypass LAN", "绕过局域网直连"), Kind: components.FieldToggle, BoolValue: s.BypassLAN},
+		{Key: "builtin_junk_filter", Label: m.tr("Built-in Junk Filter", "内置垃圾节点过滤"), Kind: components.FieldToggle, BoolValue: s.BuiltinJunkFilter, Hint: m.tr("Filter quota/expiry/ad nodes automatically", "自动过滤剩余流量/到期/官网/公告等节点")},
+		{Key: "builtin_junk_regex", Label: m.tr("Built-in Junk Regex", "内置垃圾过滤正则"), Kind: components.FieldText, Value: s.BuiltinJunkRegex, Placeholder: m.tr("Leave empty to reset to built-in default regex", "留空保存将恢复默认内置正则")},
+		{Key: "auto_group_on_sync", Label: m.tr("Auto-Group on Sync", "同步自动按地区分组"), Kind: components.FieldToggle, BoolValue: s.AutoGroupOnSync, Hint: m.tr("Create regional groups after subscription sync", "订阅同步或导入后自动按地区建组")},
 	}
 	fm := m.newFormModal("settings.edit", m.tr("Global Settings Editor", "全局设置编辑器"), m.tr("All changes persist to SQLite and take effect immediately on the daemon", "所有修改将持久化到 SQLite 并立即生效"), fields)
 	m.formModal = fm
@@ -733,6 +768,10 @@ func (m *AppModel) submitSettingsForm(fm *components.FormModal) (tea.Model, tea.
 		fm.ErrorMsg = err.Error()
 		return m, nil
 	}
+	junkRegex := fm.String("builtin_junk_regex")
+	if junkRegex == "" {
+		junkRegex = model.DefaultBuiltinJunkRegex
+	}
 	s := model.Settings{
 		Language:               nonEmpty(fm.String("language"), "en"),
 		EngineMode:             fm.String("engine_mode"),
@@ -753,6 +792,9 @@ func (m *AppModel) submitSettingsForm(fm *components.FormModal) (tea.Model, tea.
 		FeedAPIListen:          fm.String("feed_api_listen"),
 		TUIQuitBehavior:        fm.String("tui_quit_behavior"),
 		BypassLAN:              fm.Bool("bypass_lan"),
+		BuiltinJunkFilter:      fm.Bool("builtin_junk_filter"),
+		BuiltinJunkRegex:       junkRegex,
+		AutoGroupOnSync:        fm.Bool("auto_group_on_sync"),
 	}
 	return m.validateAndSaveSettings(s)
 }
@@ -799,6 +841,12 @@ func (m *AppModel) submitSingleSettingForm(fm *components.FormModal) (tea.Model,
 		s.HealthCheckIntervalSec = n
 	case "feed_api_listen":
 		s.FeedAPIListen = val
+	case "builtin_junk_regex":
+		if val == "" {
+			s.BuiltinJunkRegex = model.DefaultBuiltinJunkRegex
+		} else {
+			s.BuiltinJunkRegex = val
+		}
 	}
 	return m.validateAndSaveSettings(s)
 }

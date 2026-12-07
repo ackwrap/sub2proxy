@@ -345,6 +345,9 @@ func (s *Service) Sync(ctx context.Context, subID int64) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	if !s.beginSync(subID) {
 		return fmt.Errorf("%w (subscription %d)", ErrSyncInProgress, subID)
@@ -403,7 +406,7 @@ func (s *Service) Sync(ctx context.Context, subID int64) error {
 		return failSync(errors.New("subscription parsed 0 nodes; existing nodes preserved"), 0, 0)
 	}
 
-	filtered, err := filterParsedNodes(parsed, item.IncludeRegex, item.ExcludeRegex)
+	filtered, err := s.filterWithSettings(parsed, item.IncludeRegex, item.ExcludeRegex)
 	if err != nil {
 		return failSync(err, len(parsed), 0)
 	}
@@ -413,6 +416,9 @@ func (s *Service) Sync(ctx context.Context, subID int64) error {
 			len(parsed),
 			0,
 		)
+	}
+	if err := ctx.Err(); err != nil {
+		return failSync(err, len(parsed), len(filtered))
 	}
 
 	added, removed, err := s.store.ReplaceSubscriptionNodes(subID, filtered)
@@ -515,7 +521,7 @@ func (s *Service) ImportManual(req model.ManualImportRequest) (*model.ManualImpo
 		return nil, errors.New("no valid proxy nodes found in input")
 	}
 
-	filtered, err := filterParsedNodes(parsed, req.IncludeRegex, req.ExcludeRegex)
+	filtered, err := s.filterWithSettings(parsed, req.IncludeRegex, req.ExcludeRegex)
 	if err != nil {
 		return nil, err
 	}
@@ -605,7 +611,7 @@ func (s *Service) PreviewFilter(req model.FilterPreviewRequest) (*model.FilterPr
 		return nil, errors.New("subscription_id or content is required")
 	}
 
-	matched, err := filterParsedNodes(source, req.IncludeRegex, req.ExcludeRegex)
+	matched, err := s.filterWithSettings(source, req.IncludeRegex, req.ExcludeRegex)
 	if err != nil {
 		return nil, err
 	}
@@ -652,16 +658,22 @@ func (s *Service) fetchHTTP(ctx context.Context, item *model.Subscription) ([]by
 	}
 
 	client := &http.Client{Timeout: timeout}
-	if item.UseProxy && s.proxyURLProvider != nil {
-		if proxyRaw := strings.TrimSpace(s.proxyURLProvider()); proxyRaw != "" {
-			proxyURL, err := url.Parse(proxyRaw)
-			if err != nil {
-				return nil, subscriptionUserInfo{}, fmt.Errorf("invalid local proxy URL %q: %w", proxyRaw, err)
-			}
-			transport := http.DefaultTransport.(*http.Transport).Clone()
-			transport.Proxy = http.ProxyURL(proxyURL)
-			client.Transport = transport
+	if item.UseProxy {
+		proxyRaw := ""
+		if s.proxyURLProvider != nil {
+			proxyRaw = strings.TrimSpace(s.proxyURLProvider())
 		}
+		if proxyRaw == "" {
+			return nil, subscriptionUserInfo{}, errors.New("subscription requires a local proxy, but none is active")
+		}
+		proxyURL, err := url.Parse(proxyRaw)
+		if err != nil || proxyURL.Scheme == "" || proxyURL.Host == "" {
+			return nil, subscriptionUserInfo{}, errors.New("invalid local proxy URL")
+		}
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		defer transport.CloseIdleConnections()
+		transport.Proxy = http.ProxyURL(proxyURL)
+		client.Transport = transport
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, item.URL, nil)
@@ -688,9 +700,12 @@ func (s *Service) fetchHTTP(ctx context.Context, item *model.Subscription) ([]by
 		return nil, subscriptionUserInfo{}, fmt.Errorf("subscription HTTP status %d", resp.StatusCode)
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, subscriptionUserInfo{}, fmt.Errorf("read subscription response: %w", err)
+	}
+	if len(body) > maxResponseBytes {
+		return nil, subscriptionUserInfo{}, fmt.Errorf("subscription response exceeds %d MiB", maxResponseBytes/(1024*1024))
 	}
 
 	info := parseSubscriptionUserInfo(resp.Header.Get("Subscription-Userinfo"))
@@ -758,7 +773,30 @@ func parseFlexibleInt64(s string) (int64, error) {
 	return int64(f), nil
 }
 
+func (s *Service) filterWithSettings(nodes []model.ParsedNode, includeRegex, excludeRegex string) ([]model.ParsedNode, error) {
+	settings, err := s.store.GetSettings()
+	if err != nil {
+		return nil, fmt.Errorf("load subscription filter settings: %w", err)
+	}
+	if !settings.BuiltinJunkFilter {
+		return filterParsedNodes(nodes, includeRegex, excludeRegex)
+	}
+	pattern := strings.TrimSpace(settings.BuiltinJunkRegex)
+	if pattern == "" {
+		pattern = model.DefaultBuiltinJunkRegex
+	}
+	junkRe, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, fmt.Errorf("invalid builtin_junk_regex: %w", err)
+	}
+	return filterParsedNodesWithJunk(nodes, includeRegex, excludeRegex, junkRe)
+}
+
 func filterParsedNodes(nodes []model.ParsedNode, includeRegex, excludeRegex string) ([]model.ParsedNode, error) {
+	return filterParsedNodesWithJunk(nodes, includeRegex, excludeRegex, nil)
+}
+
+func filterParsedNodesWithJunk(nodes []model.ParsedNode, includeRegex, excludeRegex string, junkRe *regexp.Regexp) ([]model.ParsedNode, error) {
 	var (
 		incRe *regexp.Regexp
 		excRe *regexp.Regexp
@@ -779,6 +817,9 @@ func filterParsedNodes(nodes []model.ParsedNode, includeRegex, excludeRegex stri
 
 	matched := make([]model.ParsedNode, 0, len(nodes))
 	for _, n := range nodes {
+		if junkRe != nil && junkRe.MatchString(n.Name) {
+			continue
+		}
 		if incRe != nil && !matchesParsedNode(incRe, n) {
 			continue
 		}

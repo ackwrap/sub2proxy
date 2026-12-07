@@ -95,7 +95,7 @@ func TestCLISubcommandsAgainstDaemon(t *testing.T) {
 		t.Fatalf("expected 2 imported nodes, got %d", impResp.Imported)
 	}
 
-	// 3. group auto
+	// 3. group auto (may already be populated by AutoGroupOnSync during sub import)
 	out, err = execCLI(t, "--data-dir", dataDir, "--json", "group", "auto")
 	if err != nil {
 		t.Fatalf("group auto failed: %v\n%s", err, out)
@@ -104,8 +104,8 @@ func TestCLISubcommandsAgainstDaemon(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &agRes); err != nil {
 		t.Fatalf("decode auto group result: %v\n%s", err, out)
 	}
-	if agRes.Created < 4 {
-		t.Fatalf("expected at least 4 groups (JP, US, 自动选择, 全部节点), got %d", agRes.Created)
+	if agRes.Created+agRes.Skipped < 4 {
+		t.Fatalf("expected at least 4 groups (JP, US, 自动选择, 全部节点), got %+v", agRes)
 	}
 
 	// 4. node list
@@ -169,7 +169,31 @@ func TestCLISubcommandsAgainstDaemon(t *testing.T) {
 		t.Fatalf("expected credentials in CSV:\n%s", string(rawCSV))
 	}
 
-	// 8. reload & logs
+	// 8. pool start-regions (step 5 renamed JP-Tokyo-01 -> Tokyo-Custom, leaving 美国节点 + 自动选择 matched)
+	regCSVPath := filepath.Join(t.TempDir(), "regions.csv")
+	out, err = execCLI(t, "--data-dir", dataDir, "--json",
+		"pool", "start-regions",
+		"--mode", "gateway",
+		"--protocol", "mixed",
+		"--start-port", "31300",
+		"--include-global=true",
+		"--export-csv", regCSVPath,
+	)
+	if err != nil {
+		t.Fatalf("pool start-regions failed: %v\n%s", err, out)
+	}
+	var regRes model.RegionalLaunchResult
+	if err := json.Unmarshal([]byte(out), &regRes); err != nil {
+		t.Fatalf("decode start-regions json: %v\n%s", err, out)
+	}
+	if regRes.GroupsMatched != 2 || regRes.PoolsCreated != 2 || regRes.TotalBindings != 2 {
+		t.Fatalf("unexpected start-regions result: %+v", regRes)
+	}
+	if regRes.ExportedPath != regCSVPath {
+		t.Fatalf("expected ExportedPath=%q, got %q", regCSVPath, regRes.ExportedPath)
+	}
+
+	// 9. reload & logs
 	if out, err := execCLI(t, "--data-dir", dataDir, "reload"); err != nil {
 		t.Fatalf("reload failed: %v\n%s", err, out)
 	}

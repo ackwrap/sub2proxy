@@ -91,10 +91,16 @@ func matchNodesInternal(g model.NodeGroup, allNodes []model.Node) ([]model.Node,
 	enabledByUID := make(map[string]model.Node, len(allNodes))
 	matched := make([]model.Node, 0, len(allNodes))
 	seen := make(map[string]struct{}, len(allNodes))
-
 	for _, n := range allNodes {
 		if !n.Enabled {
 			continue
+		}
+		if g.RegionalSubscriptionID > 0 {
+			scoped, ok := scopeNodeToSubscription(n, g.RegionalSubscriptionID)
+			if !ok {
+				continue
+			}
+			n = scoped
 		}
 		enabledByUID[n.UID] = n
 
@@ -102,18 +108,7 @@ func matchNodesInternal(g model.NodeGroup, allNodes []model.Node) ([]model.Node,
 			continue
 		}
 
-		// Dimension 1: Subscription filter (ID or SubscriptionName, case-insensitive).
-		if len(subFilters) > 0 {
-			subIDKey := strconv.FormatInt(n.SubscriptionID, 10)
-			subNameKey := strings.ToLower(strings.TrimSpace(n.SubscriptionName))
-			_, matchID := subFilters[subIDKey]
-			_, matchName := subFilters[subNameKey]
-			if !matchID && (subNameKey == "" || !matchName) {
-				continue
-			}
-		}
-
-		// Dimension 2: Protocol filter (case-insensitive).
+		// Protocol filter (case-insensitive).
 		if len(protoFilters) > 0 {
 			protoKey := strings.ToLower(strings.TrimSpace(n.Type))
 			if _, ok := protoFilters[protoKey]; !ok {
@@ -121,19 +116,14 @@ func matchNodesInternal(g model.NodeGroup, allNodes []model.Node) ([]model.Node,
 			}
 		}
 
-		// Dimension 3: Include regex against DisplayName / Server / Type.
-		if incRe != nil && !matchesNodeRegex(incRe, n) {
-			continue
-		}
-
-		// Dimension 4: Exclude regex against DisplayName / Server / Type.
-		if excRe != nil && matchesNodeRegex(excRe, n) {
+		matchedNode, ok := matchNodeSubscription(n, subFilters, incRe, excRe)
+		if !ok {
 			continue
 		}
 
 		if _, dup := seen[n.UID]; !dup {
 			seen[n.UID] = struct{}{}
-			matched = append(matched, n)
+			matched = append(matched, matchedNode)
 		}
 	}
 
@@ -156,6 +146,44 @@ func matchNodesInternal(g model.NodeGroup, allNodes []model.Node) ([]model.Node,
 	}
 
 	return matched, nil
+}
+
+func scopeNodeToSubscription(n model.Node, subID int64) (model.Node, bool) {
+	if n.SubscriptionID != subID {
+		for _, member := range n.Subscriptions {
+			if member.ID == subID {
+				n.SubscriptionID, n.SubscriptionName, n.Name = member.ID, member.Name, member.NodeName
+				break
+			}
+		}
+	}
+	n.Subscriptions = nil
+	return n, n.SubscriptionID == subID
+}
+
+func matchNodeSubscription(n model.Node, filters map[string]struct{}, include, exclude *regexp.Regexp) (model.Node, bool) {
+	matchesName := func(node model.Node) bool {
+		return (include == nil || matchesNodeRegex(include, node)) &&
+			(exclude == nil || !matchesNodeRegex(exclude, node))
+	}
+	if len(filters) == 0 {
+		return n, matchesName(n)
+	}
+	members := n.Subscriptions
+	if len(members) == 0 {
+		members = []model.NodeSubscription{{ID: n.SubscriptionID, Name: n.SubscriptionName, NodeName: n.Name}}
+	}
+	for _, member := range members {
+		_, matchID := filters[strconv.FormatInt(member.ID, 10)]
+		_, matchName := filters[strings.ToLower(strings.TrimSpace(member.Name))]
+		if matchID || matchName {
+			n.SubscriptionID, n.SubscriptionName, n.Name = member.ID, member.Name, member.NodeName
+			if matchesName(n) {
+				return n, true
+			}
+		}
+	}
+	return model.Node{}, false
 }
 
 func matchesNodeRegex(re *regexp.Regexp, n model.Node) bool {

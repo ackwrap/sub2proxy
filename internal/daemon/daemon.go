@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -71,10 +72,14 @@ type Daemon struct {
 	ctrlServer *control.Server
 
 	reconcileMu        sync.Mutex
+	regionalLaunches   chan struct{}
 	debounceMu         sync.Mutex
 	debounceTimer      *time.Timer
 	reconcileStopped   bool
 	inDynamicReconcile atomic.Bool
+
+	bindingMu      sync.RWMutex
+	activeBindings map[int64]model.PortBinding
 
 	selectMu             sync.Mutex
 	suppressGroupTrigger atomic.Bool
@@ -83,10 +88,10 @@ type Daemon struct {
 	lastExportPath string
 	lastExportAt   int64
 
-	uploadRate  atomic.Int64
+	uploadRate   atomic.Int64
 	downloadRate atomic.Int64
-	activeConns atomic.Int64
-	trafficWake chan struct{}
+	activeConns  atomic.Int64
+	trafficWake  chan struct{}
 
 	bgWG            sync.WaitGroup
 	stopOnce        sync.Once
@@ -115,11 +120,12 @@ func New(opts Options) (*Daemon, error) {
 	}
 
 	return &Daemon{
-		paths:       p,
-		controlAddr: ctrlAddr,
-		version:     ver,
-		trafficWake: make(chan struct{}, 1),
-		doneCh:      make(chan struct{}),
+		paths:            p,
+		controlAddr:      ctrlAddr,
+		version:          ver,
+		trafficWake:      make(chan struct{}, 1),
+		regionalLaunches: make(chan struct{}, 1),
+		doneCh:           make(chan struct{}),
 	}, nil
 }
 
@@ -227,7 +233,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		st,
 		sub.WithProxyURLProvider(d.localProxyURL),
 		sub.WithEventHandler(hub.Broadcast),
-		sub.WithOnNodesChanged(d.onNodesChanged),
+		sub.WithOnNodesChanged(d.onSubNodesChanged),
 	)
 	d.probeSvc = probe.NewService(st, d.coreMgr, d.groupSvc, hub.Broadcast, d.onProbeStateChanged)
 	d.feedServer = exporter.NewFeedServer(d)
@@ -416,6 +422,36 @@ func (d *Daemon) logf(source, level, module, format string, args ...any) {
 	}
 }
 
+func (d *Daemon) onSubNodesChanged() {
+	if d.hub != nil {
+		d.hub.Broadcast("node.updated", map[string]any{"changed": true})
+	}
+	d.autoGroupIfEnabled()
+	d.ScheduleReconcile()
+}
+
+func (d *Daemon) autoGroupIfEnabled() {
+	if d.store == nil || d.groupSvc == nil || d.isStopping() {
+		return
+	}
+	settings, err := d.store.GetSettings()
+	if err != nil || !settings.AutoGroupOnSync {
+		return
+	}
+	nodes, err := d.store.ListNodes(model.NodeFilter{EnabledOnly: true})
+	if err != nil || len(nodes) == 0 {
+		return
+	}
+	res, err := d.groupSvc.AutoGroup(model.AutoGroupRequest{})
+	if err != nil {
+		d.logf("app", "warn", "group", "auto-group on sync failed: %v", err)
+		return
+	}
+	if res != nil && res.Created > 0 {
+		d.logf("app", "info", "group", "auto-grouped %d group(s) on sync", res.Created)
+	}
+}
+
 func (d *Daemon) onNodesChanged() {
 	if d.hub != nil {
 		d.hub.Broadcast("node.updated", map[string]any{"changed": true})
@@ -459,10 +495,7 @@ func (d *Daemon) onProbeStateChanged() {
 }
 
 func (d *Daemon) localProxyURL() string {
-	if d.coreMgr == nil || !d.coreMgr.IsRunning() {
-		return ""
-	}
-	bindings, err := d.store.ListPortBindings(0)
+	bindings, err := d.listExportBindings(true)
 	if err != nil {
 		return ""
 	}
@@ -484,7 +517,32 @@ func (d *Daemon) localProxyURL() string {
 // --- exporter.FeedProvider implementation ---
 
 func (d *Daemon) ListBindingsForFeed() ([]model.PortBinding, error) {
-	return d.store.ListPortBindings(0)
+	return d.listExportBindings(true)
+}
+
+func (d *Daemon) listExportBindings(onlyLoaded bool) ([]model.PortBinding, error) {
+	d.bindingMu.RLock()
+	defer d.bindingMu.RUnlock()
+	running := d.activeBindings != nil && d.coreMgr.IsRunning()
+	if onlyLoaded && !running {
+		return nil, nil
+	}
+	bindings, err := d.store.ListPortBindings(0)
+	if err != nil {
+		return nil, err
+	}
+	result := bindings[:0]
+	for _, b := range bindings {
+		applied, exists := d.activeBindings[b.ID]
+		if !running || !exists || !b.SameListener(applied) {
+			if onlyLoaded {
+				continue
+			}
+			b.VerifyStatus, b.NodeStatus, b.VerifyLatencyMS = "unknown", "", 0
+		}
+		result = append(result, b)
+	}
+	return result, nil
 }
 
 func (d *Daemon) GetSettingsForFeed() (model.Settings, error) {
@@ -591,6 +649,11 @@ func (d *Daemon) GetSettings() (model.Settings, error) {
 }
 
 func (d *Daemon) SaveSettings(s model.Settings) (model.Settings, error) {
+	d.reconcileMu.Lock()
+	defer d.reconcileMu.Unlock()
+	if d.isStopping() {
+		return model.Settings{}, errors.New("daemon is stopping")
+	}
 	prev, err := d.store.GetSettings()
 	if err != nil {
 		return model.Settings{}, err
@@ -618,43 +681,51 @@ func (d *Daemon) SaveSettings(s model.Settings) (model.Settings, error) {
 	if strings.TrimSpace(s.TUIQuitBehavior) == "" {
 		s.TUIQuitBehavior = "ask"
 	}
-
-	if err := d.store.SaveSettings(s); err != nil {
-		return model.Settings{}, err
-	}
-	saved, err := d.store.GetSettings()
-	if err != nil {
-		return model.Settings{}, err
+	s.BuiltinJunkRegex = strings.TrimSpace(s.BuiltinJunkRegex)
+	if _, err := regexp.Compile(s.BuiltinJunkRegex); err != nil &&
+		(s.BuiltinJunkFilter || s.BuiltinJunkRegex != prev.BuiltinJunkRegex) {
+		return model.Settings{}, fmt.Errorf("%w: invalid builtin_junk_regex: %v", control.ErrBadRequest, err)
 	}
 
-	engineChanged := !strings.EqualFold(prev.EngineMode, saved.EngineMode) ||
-		strings.TrimSpace(prev.ExternalSingboxBin) != strings.TrimSpace(saved.ExternalSingboxBin)
+	engineChanged := !strings.EqualFold(prev.EngineMode, s.EngineMode) ||
+		(s.EngineMode == "external" && strings.TrimSpace(prev.ExternalSingboxBin) != strings.TrimSpace(s.ExternalSingboxBin))
+	configChanged := engineChanged || prev.LogLevel != s.LogLevel || prev.BypassLAN != s.BypassLAN ||
+		prev.DefaultListen != s.DefaultListen || prev.ProbeTestURL != s.ProbeTestURL
+	var replacement core.Engine
 	if engineChanged {
-		eng := d.newEngine(saved)
-		if err := d.coreMgr.SetEngine(eng); err != nil {
-			d.logf("app", "error", "settings", "switch core engine failed: %v", err)
+		replacement = d.newEngine(s)
+	}
+
+	err = d.feedServer.ReconfigureAndCommit(s.FeedAPIEnabled, s.FeedAPIListen, func() error {
+		persist := func() error { return d.store.SaveSettings(s) }
+		if !configChanged {
+			return persist()
 		}
-	}
-
-	if d.feedServer != nil {
-		if err := d.feedServer.Reconfigure(saved.FeedAPIEnabled, saved.FeedAPIListen); err != nil {
-			d.logf("app", "error", "feed", "reconfigure feed server failed: %v", err)
-			return saved, fmt.Errorf("reconfigure feed api: %w", err)
+		candidate, err := d.buildCoreCandidate(s)
+		if err != nil {
+			return err
 		}
+		return d.applyCoreCandidate(d.baseCtx(), candidate, replacement, persist)
+	})
+	if err != nil {
+		d.logf("app", "error", "settings", "apply settings failed: %v", err)
+		return model.Settings{}, err
 	}
 
-	if d.probeSvc != nil {
-		d.probeSvc.UpdateWatchdogInterval(saved.HealthCheckIntervalSec)
+	if d.probeSvc != nil && prev.HealthCheckIntervalSec != s.HealthCheckIntervalSec {
+		d.probeSvc.UpdateWatchdogInterval(s.HealthCheckIntervalSec)
 	}
 
-	if engineChanged ||
-		prev.LogLevel != saved.LogLevel ||
-		prev.BypassLAN != saved.BypassLAN ||
-		prev.ProbeTestURL != saved.ProbeTestURL {
+	if engineChanged {
 		d.ScheduleReconcile()
 	}
-
-	return saved, nil
+	if configChanged {
+		d.broadcastCoreState()
+	}
+	if configChanged || prev.ExportHost != s.ExportHost {
+		d.RunAutoExports()
+	}
+	return d.store.GetSettings()
 }
 
 func (d *Daemon) BackupDB(destPath string) (string, error) {
@@ -909,7 +980,14 @@ func (d *Daemon) RunProbe(ctx context.Context, req model.ProbeRequest) (*model.P
 // --- control.Backend: Exports ---
 
 func (d *Daemon) Export(req model.ExportRequest) (*model.ExportResponse, error) {
-	bindings, err := d.store.ListPortBindings(0)
+	return d.export(d.baseCtx(), req)
+}
+
+func (d *Daemon) export(ctx context.Context, req model.ExportRequest) (*model.ExportResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	bindings, err := d.listExportBindings(req.AliveOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -919,7 +997,7 @@ func (d *Daemon) Export(req model.ExportRequest) (*model.ExportResponse, error) 
 	}
 
 	resolved := d.resolveExportRequest(req)
-	resp, err := exporter.Render(bindings, resolved, settings)
+	resp, err := exporter.RenderContext(ctx, bindings, resolved, settings)
 	if err != nil {
 		return nil, err
 	}
@@ -942,7 +1020,7 @@ func (d *Daemon) CreateExportTarget(t model.ExportTarget) (*model.ExportTarget, 
 		return nil, err
 	}
 	if created.AutoSync {
-		_, _ = d.runSingleExportTarget(*created)
+		_, _ = d.runSingleExportTarget(d.baseCtx(), *created)
 		if refreshed, err := d.store.GetExportTarget(created.ID); err == nil {
 			created = refreshed
 		}
@@ -959,7 +1037,7 @@ func (d *Daemon) UpdateExportTarget(id int64, t model.ExportTarget) (*model.Expo
 		return nil, err
 	}
 	if updated.AutoSync {
-		_, _ = d.runSingleExportTarget(*updated)
+		_, _ = d.runSingleExportTarget(d.baseCtx(), *updated)
 		if refreshed, err := d.store.GetExportTarget(updated.ID); err == nil {
 			updated = refreshed
 		}
@@ -976,10 +1054,10 @@ func (d *Daemon) RunExportTarget(id int64) (*model.ExportResponse, error) {
 	if err != nil {
 		return nil, err
 	}
-	return d.runSingleExportTarget(*target)
+	return d.runSingleExportTarget(d.baseCtx(), *target)
 }
 
-func (d *Daemon) runSingleExportTarget(t model.ExportTarget) (*model.ExportResponse, error) {
+func (d *Daemon) runSingleExportTarget(ctx context.Context, t model.ExportTarget) (*model.ExportResponse, error) {
 	req := model.ExportRequest{
 		Format:       t.Format,
 		Template:     t.Template,
@@ -991,7 +1069,7 @@ func (d *Daemon) runSingleExportTarget(t model.ExportTarget) (*model.ExportRespo
 		FilePath:     t.FilePath,
 	}
 
-	resp, err := d.Export(req)
+	resp, err := d.export(ctx, req)
 	now := time.Now().Unix()
 	if err != nil {
 		redactedErr := core.RedactMessage(err.Error())

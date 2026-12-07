@@ -138,6 +138,12 @@ type exportFinishedMsg struct {
 	err             error
 }
 
+type regionalLaunchFinishedMsg struct {
+	res      *model.RegionalLaunchResult
+	protocol string
+	err      error
+}
+
 type stopDaemonDoneMsg struct {
 	err error
 }

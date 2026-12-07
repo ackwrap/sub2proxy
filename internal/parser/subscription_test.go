@@ -299,8 +299,9 @@ func TestSubscriptionProtocolSupportReasons(t *testing.T) {
 
 func TestEmbeddedProtocolSupport(t *testing.T) {
 	for _, protocol := range []string{
-		"vless", "vmess", "trojan", "shadowsocks", "ss", "hysteria", "hysteria2", "hy2",
-		"tuic", "anytls", "wireguard", "wg", "socks", "socks5", "socks4", "socks4a", "http", "https", "ssh",
+		"vless", "vmess", "trojan", "shadowsocks", "ss", "ssr", "shadowsocksr", "snell",
+		"hysteria", "hysteria2", "hy2", "tuic", "anytls", "wireguard", "wg",
+		"socks", "socks5", "socks4", "socks4a", "http", "https", "ssh",
 	} {
 		if !IsEmbeddedSupportedProtocol(protocol) {
 			t.Fatalf("expected %s to be supported in embedded sing-box", protocol)
@@ -310,7 +311,7 @@ func TestEmbeddedProtocolSupport(t *testing.T) {
 		}
 	}
 
-	for _, protocol := range []string{"ssr", "shadowsocksr", "naive", "snell", "mieru"} {
+	for _, protocol := range []string{"naive", "mieru"} {
 		if IsEmbeddedSupportedProtocol(protocol) {
 			t.Fatalf("expected %s to require external patched sing-box", protocol)
 		}

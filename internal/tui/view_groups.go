@@ -34,6 +34,8 @@ func (m *AppModel) handleGroupsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.groupCursor = max(0, len(m.groups)-1)
 	case "A":
 		m.openAutoGroupModal()
+	case "S":
+		m.openStartRegionalProxiesModal(0, false)
 	case "a":
 		m.openGroupModal(nil)
 	case "e":
