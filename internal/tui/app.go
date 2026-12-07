@@ -30,8 +30,12 @@ const (
 	TabGroups
 	TabNodes
 	TabProxies
-	TabSystem
+	TabLogs
+	TabConns
+	TabSettings
 )
+
+const tabCount = 7
 
 type tabRegion struct {
 	tab   TabID
@@ -97,7 +101,6 @@ type AppModel struct {
 	proxyScopeSelected bool // false = All Pools (default), true = Selected Pool Only
 	showAuthPlain      bool
 
-	systemSubTab       int // 0 = Logs, 1 = Connections, 2 = Settings & Auto-Exports
 	logLevelFilter     string
 	logKeyword         string
 	logSearchActive    bool
@@ -626,7 +629,7 @@ func (m *AppModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.activeTab == TabNodes && m.nodeSearchActive {
 		return m.handleNodeSearchKey(msg)
 	}
-	if m.activeTab == TabSystem && m.systemSubTab == 0 && m.logSearchActive {
+	if m.activeTab == TabLogs && m.logSearchActive {
 		return m.handleLogSearchKey(msg)
 	}
 
@@ -649,11 +652,15 @@ func (m *AppModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "4":
 		return m.switchTab(TabProxies)
 	case "5":
-		return m.switchTab(TabSystem)
+		return m.switchTab(TabLogs)
+	case "6":
+		return m.switchTab(TabConns)
+	case "7":
+		return m.switchTab(TabSettings)
 	case "tab":
-		return m.switchTab(TabID((int(m.activeTab) + 1) % 5))
+		return m.switchTab(TabID((int(m.activeTab) + 1) % tabCount))
 	case "shift+tab":
-		return m.switchTab(TabID((int(m.activeTab) + 4) % 5))
+		return m.switchTab(TabID((int(m.activeTab) + tabCount - 1) % tabCount))
 	case "F5":
 		return m, m.reloadCmd(reloadAll)
 	}
@@ -668,8 +675,12 @@ func (m *AppModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleNodesKey(msg)
 	case TabProxies:
 		return m.handleProxiesKey(msg)
-	case TabSystem:
-		return m.handleSystemKey(msg)
+	case TabLogs:
+		return m.handleLogsSubViewKey(msg)
+	case TabConns:
+		return m.handleConnsSubViewKey(msg)
+	case TabSettings:
+		return m.handleSettingsSubViewKey(msg)
 	}
 	return m, nil
 }
@@ -688,8 +699,12 @@ func (m *AppModel) switchTab(tab TabID) (tea.Model, tea.Cmd) {
 		return m, m.loadNodesCmd()
 	case TabProxies:
 		return m, tea.Batch(m.loadPoolsCmd(), m.loadBindingsCmd())
-	case TabSystem:
-		return m, tea.Batch(m.loadLogsCmd(), m.loadConnsCmd(), m.loadSettingsCmd(), m.loadExportTargetsCmd())
+	case TabLogs:
+		return m, m.loadLogsCmd()
+	case TabConns:
+		return m, m.loadConnsCmd()
+	case TabSettings:
+		return m, tea.Batch(m.loadSettingsCmd(), m.loadExportTargetsCmd())
 	}
 	return m, nil
 }
@@ -735,8 +750,12 @@ func (m *AppModel) View() string {
 		body = m.renderNodesView(w, bodyH)
 	case TabProxies:
 		body = m.renderProxiesView(w, bodyH)
-	case TabSystem:
-		body = m.renderSystemView(w, bodyH)
+	case TabLogs:
+		body = m.renderLogsSubView(w, bodyH)
+	case TabConns:
+		body = m.renderConnsSubView(w, bodyH)
+	case TabSettings:
+		body = m.renderSettingsSubView(w, bodyH)
 	}
 
 	// Ensure body occupies exact height so footer stays pinned at the bottom.
@@ -835,28 +854,51 @@ func (m *AppModel) renderHeader(w int) string {
 	return l1 + "\n" + l2
 }
 
-// renderTabBar renders the clickable 5-tab bar and records exact horizontal click hitboxes.
+// renderTabBar renders the clickable 7-tab flat navigation bar and records exact horizontal click hitboxes.
 func (m *AppModel) renderTabBar(w int) string {
-	tabs := []struct {
+	type tabItem struct {
 		id    TabID
 		label string
-	}{
-		{TabSubs, m.trf("[1] Subs (%d)", "[1] 订阅 (%d)", len(m.subs))},
-		{TabGroups, m.trf("[2] Groups (%d)", "[2] 分组 (%d)", len(m.groups))},
-		{TabNodes, m.trf("[3] Nodes (%d)", "[3] 节点 (%d)", len(m.nodes))},
-		{TabProxies, m.trf("[4] Proxies (%d)", "[4] 代理池 (%d)", len(m.bindings))},
-		{TabSystem, m.tr("[5] Logs & Settings", "[5] 日志与设置")},
+	}
+	var tabs []tabItem
+	compact := w < 102
+	if compact {
+		tabs = []tabItem{
+			{TabSubs, m.tr("[1]Subs", "[1]订阅")},
+			{TabGroups, m.tr("[2]Grps", "[2]分组")},
+			{TabNodes, m.tr("[3]Nodes", "[3]节点")},
+			{TabProxies, m.tr("[4]Proxy", "[4]代理池")},
+			{TabLogs, m.tr("[5]Logs", "[5]日志")},
+			{TabConns, m.tr("[6]Conn", "[6]连接")},
+			{TabSettings, m.tr("[7]Set", "[7]设置")},
+		}
+	} else {
+		tabs = []tabItem{
+			{TabSubs, m.trf("[1] Subs (%d)", "[1] 订阅 (%d)", len(m.subs))},
+			{TabGroups, m.trf("[2] Groups (%d)", "[2] 分组 (%d)", len(m.groups))},
+			{TabNodes, m.trf("[3] Nodes (%d)", "[3] 节点 (%d)", len(m.nodes))},
+			{TabProxies, m.trf("[4] Proxies (%d)", "[4] 代理池 (%d)", len(m.bindings))},
+			{TabLogs, m.trf("[5] Logs (%d)", "[5] 日志 (%d)", len(m.logs))},
+			{TabConns, m.trf("[6] Conns (%d)", "[6] 连接 (%d)", len(m.conns))},
+			{TabSettings, m.tr("[7] Settings", "[7] 设置")},
+		}
 	}
 
 	m.tabRegions = m.tabRegions[:0]
 	x := 0
 	var rendered []string
+	activeStyle := styleTabActive
+	inactiveStyle := styleTabInactive
+	if compact {
+		activeStyle = activeStyle.Padding(0, 0)
+		inactiveStyle = inactiveStyle.Padding(0, 0)
+	}
 	for _, t := range tabs {
 		var seg string
 		if t.id == m.activeTab {
-			seg = styleTabActive.Render(t.label)
+			seg = activeStyle.Render(t.label)
 		} else {
-			seg = styleTabInactive.Render(t.label)
+			seg = inactiveStyle.Render(t.label)
 		}
 		segW := lipgloss.Width(seg)
 		m.tabRegions = append(m.tabRegions, tabRegion{tab: t.id, start: x, end: x + segW - 1})
@@ -891,24 +933,21 @@ func (m *AppModel) renderFooter(w int) string {
 			"[S]Start Regions [w]Pane [f]Scope [b]Batch [g]Gateway [a]Pin [e]Edit [R]Rebuild [v]Verify [x]Export [c]Copy [s]Auth [d]Del",
 			"[S]按地区启动 [w]切窗 [f]范围 [b]批量池 [g]网关 [a]固定端口 [e]编辑 [R]重建 [v]验证 [x]导出 [c]复制 [s]密码 [d]删除",
 		)
-	case TabSystem:
-		switch m.systemSubTab {
-		case 0:
-			hints = m.tr(
-				"[ [/] ]SubView [l]Level [/]Keyword [Space]Pause [C]Clear [r]Refresh",
-				"[ [/] ]子视图 [l]级别 [/]关键字 [Space]暂停 [C]清空 [r]刷新",
-			)
-		case 1:
-			hints = m.tr(
-				"[ [/] ]SubView [k]CloseConn [K]CloseAll [r]Refresh",
-				"[ [/] ]子视图 [k]断开连接 [K]全部断开 [r]刷新",
-			)
-		default:
-			hints = m.tr(
-				"[ [/] ]SubView [w]Pane [e/Enter]Edit [a]AddExport [X]RunExport [r]Reload [B]Backup [S]StopDaemon",
-				"[ [/] ]子视图 [w]切窗 [e/Enter]编辑 [a]增导出 [X]执行导出 [r]重载 [B]备份 [S]停守护",
-			)
-		}
+	case TabLogs:
+		hints = m.tr(
+			"[l]Level [/]Keyword [Space]Pause [C]Clear [r]Refresh",
+			"[l]级别 [/]关键字 [Space]暂停 [C]清空 [r]刷新",
+		)
+	case TabConns:
+		hints = m.tr(
+			"[k]CloseConn [K]CloseAll [r]Refresh",
+			"[k]断开连接 [K]全部断开 [r]刷新",
+		)
+	case TabSettings:
+		hints = m.tr(
+			"[w]Pane [e/Enter]Edit [a]AddExport [X]RunExport [r]Reload [B]Backup [S]StopDaemon",
+			"[w]切窗 [e/Enter]编辑 [a]增导出 [X]执行导出 [r]重载 [B]备份 [S]停守护",
+		)
 	}
 
 	global := m.tr("[Ctrl+P]Commands [?]Help [q]Quit", "[Ctrl+P]命令面板 [?]帮助 [q]退出")
@@ -1214,7 +1253,7 @@ func (m *AppModel) openHelpModal() {
 	if m.isZH() {
 		lines = []string{
 			styleCyan.Render("全局导航与弹窗"),
-			"  1..5 / Tab / Shift+Tab / 鼠标点击  切换主视图（订阅 / 分组 / 节点 / 代理池 / 日志与设置）",
+			"  1..7 / Tab / Shift+Tab / 鼠标点击  切换一级菜单（订阅 / 分组 / 节点 / 代理池 / 日志 / 连接 / 设置）",
 			"  Ctrl+P                           打开模糊搜索命令面板（含中英文切换与全部操作）",
 			"  ?                                打开 / 关闭此快捷键帮助",
 			"  q / Ctrl+C                       退出确认（分离后台运行 vs 停止守护进程）",
@@ -1253,17 +1292,16 @@ func (m *AppModel) openHelpModal() {
 			"  x                                可视化导出（CSV / JSON / TXT / Env + 保存自动导出）",
 			"  c / s                            复制代理地址、curl、PowerShell/Bash 环境变量 / 显隐密码",
 			"",
-			styleCyan.Render("[5] 日志、连接与设置"),
-			"  [ / ]                            切换子视图（日志 / 活跃连接 / 设置与自动导出）",
-			"  日志: l / / / Space / C          切换日志级别 / 关键字过滤 / 暂停滚动 / 清空日志",
-			"  连接: k / K / r                  断开选中连接 / 断开全部连接 / 刷新连接列表",
-			"  设置: w / e / Enter              切换窗格 / 打开完整设置表单 / 快捷切换（首行支持切换中英文）",
+			styleCyan.Render("[5] 日志 / [6] 连接 / [7] 设置"),
+			"  [5] 日志: l / / / Space / C      切换日志级别 / 关键字过滤 / 暂停滚动 / 清空日志",
+			"  [6] 连接: k / K / r              断开选中连接 / 断开全部连接 / 刷新连接列表",
+			"  [7] 设置: w / e / Enter          切换窗格 / 打开完整设置表单 / 快捷切换（首行支持切换中英文）",
 			"  自动导出与守护进程: a / X / d     添加导出目标 / 立即执行 / 删除；r=重载核心, B=备份库, S=停止守护",
 		}
 	} else {
 		lines = []string{
 			styleCyan.Render("GLOBAL NAVIGATION & OVERLAYS"),
-			"  1..5 / Tab / Shift+Tab / Click   Switch tabs (Subs, Groups, Nodes, Proxies, Logs & Settings)",
+			"  1..7 / Tab / Shift+Tab / Click   Switch tabs (Subs, Groups, Nodes, Proxies, Logs, Conns, Settings)",
 			"  Ctrl+P                           Open fuzzy Command Palette (all actions + Switch Language)",
 			"  ?                                Toggle this Help overlay",
 			"  q / Ctrl+C                       Quit dialog (Detach vs Stop Daemon)",
@@ -1302,11 +1340,10 @@ func (m *AppModel) openHelpModal() {
 			"  x                                Visual Export modal (CSV/JSON/TXT/Env + Save Auto-Export)",
 			"  c / s                            Copy URL/curl/PowerShell/Bash env / Toggle auth masking",
 			"",
-			styleCyan.Render("[5] LOGS, CONNECTIONS & SETTINGS"),
-			"  [ / ]                            Switch sub-view (Logs / Connections / Settings & Auto-Exports)",
-			"  Logs: l / / / Space / C          Cycle level / Keyword search / Pause scroll / Clear logs",
-			"  Conns: k / K / r                 Close selected / Close all / Refresh connections",
-			"  Settings: w / e / Enter          Switch pane / Full editor / Quick toggle (row 1: Language)",
+			styleCyan.Render("[5] LOGS / [6] CONNS / [7] SETTINGS"),
+			"  [5] Logs: l / / / Space / C      Cycle level / Keyword search / Pause scroll / Clear logs",
+			"  [6] Conns: k / K / r             Close selected / Close all / Refresh connections",
+			"  [7] Settings: w / e / Enter      Switch pane / Full editor / Quick toggle (row 1: Language)",
 			"  Auto-Export & Daemon: a / X / d  Add target / Run now / Delete; r=Reload, B=Backup, S=Stop",
 		}
 	}
@@ -1411,20 +1448,16 @@ func (m *AppModel) executeCommand(cmdID string) (tea.Model, tea.Cmd) {
 	case "system.toggle_feed":
 		return m, m.toggleFeedAPICmd()
 	case "system.backup":
-		m.activeTab = TabSystem
-		m.systemSubTab = 2
+		m.activeTab = TabSettings
 		m.openBackupModal()
 	case "system.settings":
-		m.activeTab = TabSystem
-		m.systemSubTab = 2
+		m.activeTab = TabSettings
 		m.openSettingsFormModal()
 	case "system.logs":
-		m.activeTab = TabSystem
-		m.systemSubTab = 0
+		m.activeTab = TabLogs
 		return m, m.loadLogsCmd()
 	case "system.conns":
-		m.activeTab = TabSystem
-		m.systemSubTab = 1
+		m.activeTab = TabConns
 		return m, m.loadConnsCmd()
 	case "daemon.stop":
 		m.confirmModal = m.newConfirmModal(

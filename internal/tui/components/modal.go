@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/atotto/clipboard"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/mattn/go-runewidth"
@@ -39,6 +40,82 @@ type FormField struct {
 	Hint        string
 	Required    bool
 	Rows        int // height for FieldTextarea (default 4)
+	cursor      int
+	cursorInit  bool
+}
+
+func (f *FormField) ensureCursor() int {
+	n := len([]rune(f.Value))
+	if !f.cursorInit {
+		f.cursor = n
+		f.cursorInit = true
+	}
+	if f.cursor < 0 {
+		f.cursor = 0
+	}
+	if f.cursor > n {
+		f.cursor = n
+	}
+	return f.cursor
+}
+
+func (f *FormField) insertAtCursor(s string) {
+	if s == "" {
+		return
+	}
+	cur := f.ensureCursor()
+	runes := []rune(f.Value)
+	ins := []rune(s)
+	next := make([]rune, 0, len(runes)+len(ins))
+	next = append(next, runes[:cur]...)
+	next = append(next, ins...)
+	next = append(next, runes[cur:]...)
+	f.Value = string(next)
+	f.cursor = cur + len(ins)
+}
+
+func sanitizeSingleLineInput(s string) string {
+	s = strings.ReplaceAll(s, "\x1b[200~", "")
+	s = strings.ReplaceAll(s, "\x1b[201~", "")
+	s = strings.TrimPrefix(s, "[200~")
+	s = strings.TrimSuffix(s, "[201~")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r < 0x20 || r == 0x7f:
+			continue
+		case r == '\u200b' || r == '\u200c' || r == '\u200d' || r == '\ufeff' || r == '\u2060':
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func sanitizeTextareaInput(s string) string {
+	s = strings.ReplaceAll(s, "\x1b[200~", "")
+	s = strings.ReplaceAll(s, "\x1b[201~", "")
+	s = strings.TrimPrefix(s, "[200~")
+	s = strings.TrimSuffix(s, "[201~")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\u200b' || r == '\u200c' || r == '\u200d' || r == '\ufeff' || r == '\u2060':
+			continue
+		case r < 0x20 && r != '\n' && r != '\t':
+			continue
+		case r == 0x7f:
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // SelectedValue returns the active string value for text/textarea/select fields.
@@ -344,6 +421,22 @@ func (m *FormModal) Update(msg tea.KeyMsg) FormAction {
 			m.moveFocus(-1)
 		case tea.KeyDown:
 			m.moveFocus(1)
+		case tea.KeyLeft:
+			cur := f.ensureCursor()
+			if cur > 0 {
+				f.cursor = cur - 1
+			}
+		case tea.KeyRight:
+			cur := f.ensureCursor()
+			if cur < len([]rune(f.Value)) {
+				f.cursor = cur + 1
+			}
+		case tea.KeyHome, tea.KeyCtrlA:
+			f.ensureCursor()
+			f.cursor = 0
+		case tea.KeyEnd, tea.KeyCtrlE:
+			f.cursor = len([]rune(f.Value))
+			f.cursorInit = true
 		case tea.KeyEnter:
 			// Move to next field (or submit if on last field)
 			if m.Focus < len(m.Fields)-1 {
@@ -352,19 +445,35 @@ func (m *FormModal) Update(msg tea.KeyMsg) FormAction {
 				m.Focus = m.submitButtonIndex()
 			}
 		case tea.KeyBackspace:
+			cur := f.ensureCursor()
 			runes := []rune(f.Value)
-			if len(runes) > 0 {
-				f.Value = string(runes[:len(runes)-1])
+			if cur > 0 && cur <= len(runes) {
+				f.Value = string(append(runes[:cur-1], runes[cur:]...))
+				f.cursor = cur - 1
+				m.ErrorMsg = ""
+			}
+		case tea.KeyDelete:
+			cur := f.ensureCursor()
+			runes := []rune(f.Value)
+			if cur >= 0 && cur < len(runes) {
+				f.Value = string(append(runes[:cur], runes[cur+1:]...))
 				m.ErrorMsg = ""
 			}
 		case tea.KeyCtrlU:
 			f.Value = ""
+			f.cursor = 0
+			f.cursorInit = true
 			m.ErrorMsg = ""
+		case tea.KeyCtrlV:
+			if clip, err := clipboard.ReadAll(); err == nil {
+				f.insertAtCursor(sanitizeSingleLineInput(clip))
+				m.ErrorMsg = ""
+			}
 		case tea.KeySpace:
-			f.Value += " "
+			f.insertAtCursor(" ")
 			m.ErrorMsg = ""
 		case tea.KeyRunes:
-			f.Value += string(msg.Runes)
+			f.insertAtCursor(sanitizeSingleLineInput(string(msg.Runes)))
 			m.ErrorMsg = ""
 		}
 	case FieldTextarea:
@@ -385,14 +494,17 @@ func (m *FormModal) Update(msg tea.KeyMsg) FormAction {
 		case tea.KeyCtrlU:
 			f.Value = ""
 			m.ErrorMsg = ""
+		case tea.KeyCtrlV:
+			if clip, err := clipboard.ReadAll(); err == nil {
+				f.Value += sanitizeTextareaInput(clip)
+				m.ErrorMsg = ""
+			}
 		case tea.KeySpace:
 			f.Value += " "
 			m.ErrorMsg = ""
 		case tea.KeyRunes:
 			// Preserve pasted newlines (bubbletea delivers bracketed paste as KeyRunes)
-			s := strings.ReplaceAll(string(msg.Runes), "\r\n", "\n")
-			s = strings.ReplaceAll(s, "\r", "\n")
-			f.Value += s
+			f.Value += sanitizeTextareaInput(string(msg.Runes))
 			m.ErrorMsg = ""
 		}
 	}
@@ -514,20 +626,12 @@ func (m *FormModal) View(maxWidth, maxHeight int) string {
 			var renderedVal string
 			if val == "" && !focused && f.Placeholder != "" {
 				renderedVal = placeholderStyle.Render(truncateText(f.Placeholder, valueW))
+			} else if focused {
+				disp := renderFocusedText(val, f.ensureCursor(), valueW)
+				renderedVal = lipgloss.NewStyle().Foreground(lipgloss.Color("#F8FAFC")).Bold(true).Render(disp)
 			} else {
-				disp := val
-				if focused {
-					disp += "█"
-				}
-				// Show tail when input exceeds valueW so typing stays visible.
-				if runewidth.StringWidth(disp) > valueW {
-					disp = tailWidth(disp, valueW)
-				}
-				if focused {
-					renderedVal = lipgloss.NewStyle().Foreground(lipgloss.Color("#F8FAFC")).Bold(true).Render(disp)
-				} else {
-					renderedVal = lipgloss.NewStyle().Foreground(lipgloss.Color("#E2E8F0")).Render(disp)
-				}
+				disp := middleEllipsis(val, valueW)
+				renderedVal = lipgloss.NewStyle().Foreground(lipgloss.Color("#E2E8F0")).Render(disp)
 			}
 			row := prefix + lbl + " " + renderedVal
 			if focused {
@@ -733,6 +837,109 @@ func (m *FormModal) View(maxWidth, maxHeight int) string {
 		Width(boxW)
 
 	return box.Render(strings.Join(out, "\n"))
+}
+
+func renderFocusedText(val string, cur int, maxW int) string {
+	if maxW <= 1 {
+		return "█"
+	}
+	runes := []rune(val)
+	if cur < 0 {
+		cur = 0
+	}
+	if cur > len(runes) {
+		cur = len(runes)
+	}
+	// Insert block cursor at cur (or replace/mark position with '|')
+	withCursor := make([]rune, 0, len(runes)+1)
+	withCursor = append(withCursor, runes[:cur]...)
+	if cur == len(runes) {
+		withCursor = append(withCursor, '█')
+	} else {
+		withCursor = append(withCursor, '▏')
+		withCursor = append(withCursor, runes[cur:]...)
+	}
+	full := string(withCursor)
+	if runewidth.StringWidth(full) <= maxW {
+		return full
+	}
+
+	// Build a sliding window around cur with « / » indicators.
+	budget := maxW - 2
+	if budget < 4 {
+		return tailWidth(full, maxW)
+	}
+	start := cur
+	end := cur + 1
+	w := runewidth.RuneWidth(withCursor[cur])
+	// Expand left first so typing keeps context visible, then right.
+	for start > 0 || end < len(withCursor) {
+		progressed := false
+		if start > 0 {
+			rw := runewidth.RuneWidth(withCursor[start-1])
+			if w+rw <= budget {
+				start--
+				w += rw
+				progressed = true
+			}
+		}
+		if end < len(withCursor) {
+			rw := runewidth.RuneWidth(withCursor[end])
+			if w+rw <= budget {
+				w += rw
+				end++
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	var out strings.Builder
+	if start > 0 {
+		out.WriteRune('«')
+	}
+	out.WriteString(string(withCursor[start:end]))
+	if end < len(withCursor) {
+		out.WriteRune('»')
+	}
+	return out.String()
+}
+
+func middleEllipsis(s string, maxW int) string {
+	if maxW <= 0 {
+		return ""
+	}
+	if runewidth.StringWidth(s) <= maxW {
+		return s
+	}
+	if maxW <= 5 {
+		return truncateText(s, maxW)
+	}
+	headW := (maxW - 1) * 60 / 100
+	tailW := maxW - 1 - headW
+	runes := []rune(s)
+	hw := 0
+	hi := 0
+	for hi < len(runes) {
+		rw := runewidth.RuneWidth(runes[hi])
+		if hw+rw > headW {
+			break
+		}
+		hw += rw
+		hi++
+	}
+	tw := 0
+	ti := len(runes)
+	for ti > hi {
+		rw := runewidth.RuneWidth(runes[ti-1])
+		if tw+rw > tailW {
+			break
+		}
+		tw += rw
+		ti--
+	}
+	return string(runes[:hi]) + "…" + string(runes[ti:])
 }
 
 func tailWidth(s string, maxW int) string {

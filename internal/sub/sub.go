@@ -849,9 +849,48 @@ func validateRegexPair(includeRegex, excludeRegex string) error {
 	return nil
 }
 
+func sanitizeSubscriptionURL(raw string) string {
+	s := strings.ReplaceAll(raw, "\x1b[200~", "")
+	s = strings.ReplaceAll(s, "\x1b[201~", "")
+	s = strings.TrimPrefix(s, "[200~")
+	s = strings.TrimSuffix(s, "[201~")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			continue
+		case r == '\u200b' || r == '\u200c' || r == '\u200d' || r == '\ufeff' || r == '\u2060':
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	s = strings.TrimSpace(b.String())
+	if len(s) >= 2 {
+		if (s[0] == '"' && s[len(s)-1] == '"') ||
+			(s[0] == '\'' && s[len(s)-1] == '\'') ||
+			(s[0] == '`' && s[len(s)-1] == '`') {
+			s = strings.TrimSpace(s[1 : len(s)-1])
+		}
+	}
+	return s
+}
+
+func redactURLForError(raw string) string {
+	s := raw
+	if q := strings.IndexByte(s, '?'); q >= 0 {
+		s = s[:q] + "?..."
+	}
+	if len(s) > 48 {
+		s = s[:48] + "..."
+	}
+	return s
+}
+
 func validateSubscriptionRequest(req model.SubscriptionRequest, existing *model.Subscription) (model.SubscriptionRequest, error) {
 	req.Name = strings.TrimSpace(req.Name)
-	req.URL = strings.TrimSpace(req.URL)
+	req.URL = sanitizeSubscriptionURL(req.URL)
 	req.SourceType = strings.ToLower(strings.TrimSpace(req.SourceType))
 	req.UserAgent = strings.TrimSpace(req.UserAgent)
 	req.SyncMode = strings.ToLower(strings.TrimSpace(req.SyncMode))
@@ -875,7 +914,7 @@ func validateSubscriptionRequest(req model.SubscriptionRequest, existing *model.
 		}
 		u, err := url.Parse(req.URL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return req, errors.New("subscription url must be a valid http:// or https:// URL")
+			return req, fmt.Errorf("subscription url must be a valid http:// or https:// URL (got %q)", redactURLForError(req.URL))
 		}
 		if req.UserAgent == "" {
 			req.UserAgent = defaultUserAgent

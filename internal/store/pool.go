@@ -76,6 +76,8 @@ SELECT
 	pb.verify_status,
 	pb.verify_latency_ms,
 	pb.last_verified_at,
+	pb.consecutive_failures,
+	pb.auto_disabled,
 	pb.enabled,
 	pb.created_at,
 	pb.updated_at
@@ -139,8 +141,9 @@ func scanProxyPool(scanner interface{ Scan(dest ...any) error }) (model.ProxyPoo
 
 func scanPortBinding(scanner interface{ Scan(dest ...any) error }) (model.PortBinding, error) {
 	var (
-		b       model.PortBinding
-		enabled int
+		b            model.PortBinding
+		autoDisabled int
+		enabled      int
 	)
 	err := scanner.Scan(
 		&b.ID,
@@ -167,6 +170,8 @@ func scanPortBinding(scanner interface{ Scan(dest ...any) error }) (model.PortBi
 		&b.VerifyStatus,
 		&b.VerifyLatencyMS,
 		&b.LastVerifiedAt,
+		&b.ConsecutiveFailures,
+		&autoDisabled,
 		&enabled,
 		&b.CreatedAt,
 		&b.UpdatedAt,
@@ -174,6 +179,7 @@ func scanPortBinding(scanner interface{ Scan(dest ...any) error }) (model.PortBi
 	if err != nil {
 		return model.PortBinding{}, err
 	}
+	b.AutoDisabled = intToBool(autoDisabled)
 	b.Enabled = intToBool(enabled)
 	return b, nil
 }
@@ -459,8 +465,8 @@ func (s *Store) ReplacePoolBindings(poolID int64, bindings []model.PortBinding) 
 			INSERT INTO port_bindings (
 				id, pool_id, port, protocol, slot_protocol, listen, target_type, target_ref,
 				username, password, verify_status, verify_latency_ms, last_verified_at,
-				enabled, created_at, updated_at
-			) VALUES (NULLIF(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+				consecutive_failures, auto_disabled, enabled, created_at, updated_at
+			) VALUES (NULLIF(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 		if err != nil {
 			return fmt.Errorf("store: prepare insert port binding: %w", err)
 		}
@@ -507,6 +513,8 @@ func (s *Store) ReplacePoolBindings(poolID int64, bindings []model.PortBinding) 
 				verifyStatus,
 				b.VerifyLatencyMS,
 				b.LastVerifiedAt,
+				b.ConsecutiveFailures,
+				boolToInt(b.AutoDisabled),
 				boolToInt(b.Enabled),
 				createdAt,
 				now,
@@ -579,7 +587,8 @@ func (s *Store) UpdatePortBinding(id int64, req model.PortBindingUpdateRequest) 
 	if _, err := tx.Exec(`
 		UPDATE port_bindings
 		SET port = ?, protocol = ?, listen = ?, username = ?, password = ?, enabled = ?, updated_at = ?,
-		    verify_status = 'unknown', verify_latency_ms = 0, last_verified_at = 0
+		    verify_status = 'unknown', verify_latency_ms = 0, last_verified_at = 0,
+		    consecutive_failures = 0, auto_disabled = 0
 		WHERE id = ?`,
 		port, protocol, listen, username, password, boolToInt(enabled), nowUnix(), id,
 	); err != nil {
@@ -658,6 +667,37 @@ func (s *Store) UpdatePortBindingVerify(id int64, status string, latencyMS int, 
 	affected, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("store: update port binding verify rows affected: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdatePortBindingHealth atomically updates verification metrics, consecutive failure counter,
+// auto-disabled marker, and enabled state for the health guardian without touching user overrides.
+func (s *Store) UpdatePortBindingHealth(
+	id int64,
+	status string,
+	latencyMS int,
+	verifiedAt int64,
+	consecutiveFailures int,
+	autoDisabled bool,
+	enabled bool,
+) error {
+	res, err := s.db.Exec(`
+		UPDATE port_bindings
+		SET verify_status = ?, verify_latency_ms = ?, last_verified_at = ?,
+		    consecutive_failures = ?, auto_disabled = ?, enabled = ?, updated_at = ?
+		WHERE id = ?`,
+		status, latencyMS, verifiedAt, consecutiveFailures, boolToInt(autoDisabled), boolToInt(enabled), nowUnix(), id,
+	)
+	if err != nil {
+		return fmt.Errorf("store: update port binding health %d: %w", id, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("store: update port binding health rows affected: %w", err)
 	}
 	if affected == 0 {
 		return ErrNotFound

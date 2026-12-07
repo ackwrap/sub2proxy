@@ -25,11 +25,28 @@ func TestLogStoreRingBufferAndRedaction(t *testing.T) {
 
 	secretToken := "super-secret-bearer-token-1234567890"
 	ls := NewLogStore(3, hub, secretToken)
+	errLogPath := filepath.Join(t.TempDir(), "sub2proxy-error.log")
+	if got := ls.SetErrorLogFile(errLogPath, ""); got != errLogPath {
+		t.Fatalf("expected error log path %q, got %q", errLogPath, got)
+	}
+	defer ls.CloseErrorLog()
 
 	ls.Add("app", "info", "auth", "token="+secretToken)
 	ls.Add("core", "warn", "sing-box", "url http://alice:topsecret@127.0.0.1:8080")
 	ls.Add("app", "error", "reconcile", "uuid 123e4567-e89b-12d3-a456-426614174000 failed")
 	ls.Add("app", "info", "export", "exported 2 rows")
+
+	rawErrLog, err := os.ReadFile(errLogPath)
+	if err != nil {
+		t.Fatalf("read error log file: %v", err)
+	}
+	errContent := string(rawErrLog)
+	if strings.Contains(errContent, "exported 2 rows") || strings.Contains(errContent, "topsecret") || strings.Contains(errContent, "123e4567-e89b-12d3-a456-426614174000") || strings.Contains(errContent, secretToken) {
+		t.Fatalf("unexpected info or unredacted secret in error log: %q", errContent)
+	}
+	if !strings.Contains(errContent, "[WARN] [core/sing-box]") || !strings.Contains(errContent, "[ERROR] [app/reconcile]") {
+		t.Fatalf("expected warn/error lines in error log, got: %q", errContent)
+	}
 
 	all := ls.List("", "", 0)
 	if len(all) != 3 {

@@ -185,6 +185,9 @@ func (d *Daemon) Start(ctx context.Context) error {
 		if d.store != nil {
 			_ = d.store.Close()
 		}
+		if d.logs != nil {
+			d.logs.CloseErrorLog()
+		}
 		_ = fl.Release()
 	}
 
@@ -211,6 +214,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	hub := control.NewEventHub()
 	logs := NewLogStore(defaultLogCapacity, hub, token)
+	logs.SetErrorLogFile(d.paths.ExeErrorLogPath(), d.paths.ErrorLogPath())
 
 	d.mu.Lock()
 	d.lock = fl
@@ -236,10 +240,16 @@ func (d *Daemon) Start(ctx context.Context) error {
 		sub.WithOnNodesChanged(d.onSubNodesChanged),
 	)
 	d.probeSvc = probe.NewService(st, d.coreMgr, d.groupSvc, hub.Broadcast, d.onProbeStateChanged)
+	d.probeSvc.SetLogger(func(level, module, msg string) {
+		d.logs.Add("app", level, module, msg)
+	})
 	d.feedServer = exporter.NewFeedServer(d)
 
 	// Control plane HTTP + WebSocket server.
 	d.ctrlServer = control.NewServer(d, token, hub)
+	d.ctrlServer.SetErrorLogger(func(level, module, msg string) {
+		d.logs.Add("app", level, module, msg)
+	})
 	actualAddr, err := d.ctrlServer.Start(d.controlAddr)
 	if err != nil {
 		cleanupOnError()
@@ -362,6 +372,10 @@ func (d *Daemon) Stop() error {
 			}
 		}
 
+		if d.logs != nil {
+			d.logs.CloseErrorLog()
+		}
+
 		if d.lock != nil {
 			if err := d.lock.Release(); err != nil {
 				errs = append(errs, fmt.Errorf("release file lock: %w", err))
@@ -479,6 +493,13 @@ func (d *Daemon) onPoolChanged() {
 func (d *Daemon) onProbeStateChanged() {
 	d.RunAutoExports()
 
+	// If the health guardian auto-disabled or auto-recovered any port binding,
+	// reconcile sing-box immediately so dead ports close and recovered ports reopen.
+	if d.bindingsEnabledStateChanged() {
+		d.ScheduleReconcile()
+		return
+	}
+
 	pools, err := d.store.ListProxyPools()
 	if err != nil {
 		return
@@ -492,6 +513,31 @@ func (d *Daemon) onProbeStateChanged() {
 			return
 		}
 	}
+}
+
+func (d *Daemon) bindingsEnabledStateChanged() bool {
+	bindings, err := d.store.ListPortBindings(0)
+	if err != nil {
+		return false
+	}
+	enabledNow := make(map[int64]model.PortBinding, len(bindings))
+	for _, b := range bindings {
+		if b.Enabled {
+			enabledNow[b.ID] = b
+		}
+	}
+	d.bindingMu.RLock()
+	defer d.bindingMu.RUnlock()
+	if len(enabledNow) != len(d.activeBindings) {
+		return true
+	}
+	for id, cur := range enabledNow {
+		prev, ok := d.activeBindings[id]
+		if !ok || !cur.SameListener(prev) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *Daemon) localProxyURL() string {

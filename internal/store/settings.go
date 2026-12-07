@@ -43,6 +43,8 @@ func (s *Store) GetSettings() (model.Settings, error) {
 			cfg.DefaultAuthPassword = val
 		case "probe_test_url":
 			cfg.ProbeTestURL = val
+		case "probe_fallback_urls":
+			cfg.ProbeFallbackURLs = val
 		case "probe_timeout_ms":
 			if n, err := strconv.Atoi(val); err == nil {
 				cfg.ProbeTimeoutMS = n
@@ -56,6 +58,18 @@ func (s *Store) GetSettings() (model.Settings, error) {
 		case "health_check_interval_sec":
 			if n, err := strconv.Atoi(val); err == nil {
 				cfg.HealthCheckIntervalSec = n
+			}
+		case "auto_disable_dead_ports":
+			if b, err := strconv.ParseBool(val); err == nil {
+				cfg.AutoDisableDeadPorts = b
+			}
+		case "dead_port_fail_threshold":
+			if n, err := strconv.Atoi(val); err == nil && n > 0 {
+				cfg.DeadPortFailThreshold = n
+			}
+		case "auto_recover_ports":
+			if b, err := strconv.ParseBool(val); err == nil {
+				cfg.AutoRecoverPorts = b
 			}
 		case "feed_api_enabled":
 			if b, err := strconv.ParseBool(val); err == nil {
@@ -104,10 +118,14 @@ func (s *Store) SaveSettings(cfg model.Settings) error {
 		{"default_auth_username", cfg.DefaultAuthUsername},
 		{"default_auth_password", cfg.DefaultAuthPassword},
 		{"probe_test_url", cfg.ProbeTestURL},
+		{"probe_fallback_urls", cfg.ProbeFallbackURLs},
 		{"probe_timeout_ms", strconv.Itoa(cfg.ProbeTimeoutMS)},
 		{"probe_concurrency", strconv.Itoa(cfg.ProbeConcurrency)},
 		{"exit_ip_url", cfg.ExitIPURL},
 		{"health_check_interval_sec", strconv.Itoa(cfg.HealthCheckIntervalSec)},
+		{"auto_disable_dead_ports", strconv.FormatBool(cfg.AutoDisableDeadPorts)},
+		{"dead_port_fail_threshold", strconv.Itoa(cfg.DeadPortFailThreshold)},
+		{"auto_recover_ports", strconv.FormatBool(cfg.AutoRecoverPorts)},
 		{"feed_api_enabled", strconv.FormatBool(cfg.FeedAPIEnabled)},
 		{"feed_api_listen", cfg.FeedAPIListen},
 		{"tui_quit_behavior", cfg.TUIQuitBehavior},

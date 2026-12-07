@@ -435,10 +435,16 @@ func (m *AppModel) renderBindingsPane(w, h int) string {
 					latPlain = fmt.Sprintf("%dms", lat)
 				}
 				verPlain := "-"
-				if b.VerifyStatus == "ok" {
+				if b.AutoDisabled {
+					verPlain = "PAUS"
+				} else if b.VerifyStatus == "ok" {
 					verPlain = "OK"
 				} else if b.VerifyStatus == "error" {
-					verPlain = "ERR"
+					if b.ConsecutiveFailures > 0 {
+						verPlain = fmt.Sprintf("E%d", b.ConsecutiveFailures)
+					} else {
+						verPlain = "ERR"
+					}
 				}
 				row := strings.Join([]string{
 					"▸ ",
@@ -467,7 +473,7 @@ func (m *AppModel) renderBindingsPane(w, h int) string {
 					PadRight(target, targetW),
 					styleMuted.Render(PadRight(authStr, 11)),
 					FormatLatency(lat, b.NodeStatus, 6),
-					FormatVerifyStatus(b.VerifyStatus, 4),
+					formatBindingVerifyCell(b),
 					styleSubtleText(PadRight(exitInfo, exitW)),
 				}, " ")
 				lines = append(lines, styleRowNormal.Width(innerW).MaxWidth(innerW).Render(row))
@@ -1407,4 +1413,14 @@ func (m *AppModel) submitVisualExportCmd(fm *components.FormModal) tea.Cmd {
 		}
 		return exportFinishedMsg{resp: resp, savedAutoTarget: savedAuto}
 	}
+}
+
+func formatBindingVerifyCell(b model.PortBinding) string {
+	if b.AutoDisabled {
+		return styleWarn.Render(PadRight("PAUS", 4))
+	}
+	if b.VerifyStatus == "error" && b.ConsecutiveFailures > 0 {
+		return styleErr.Render(PadRight(fmt.Sprintf("E%d", b.ConsecutiveFailures), 4))
+	}
+	return FormatVerifyStatus(b.VerifyStatus, 4)
 }

@@ -76,3 +76,31 @@ func (p *Paths) BackupDir() string {
 func (p *Paths) ExportDir() string {
 	return filepath.Join(p.DataDir, "exports")
 }
+
+// ErrorLogPath returns the fallback error log path inside the data directory.
+func (p *Paths) ErrorLogPath() string {
+	return filepath.Join(p.DataDir, "sub2proxy-error.log")
+}
+
+// ExeErrorLogPath returns <executable_dir>/sub2proxy-error.log for normal binaries.
+// Under `go test` binaries (*.test / *.test.exe), it returns "" so callers fall back
+// cleanly to the isolated test data directory.
+func (p *Paths) ExeErrorLogPath() string {
+	return ExeErrorLogPath()
+}
+
+// ExeErrorLogPath resolves <executable_dir>/sub2proxy-error.log without requiring Paths.
+func ExeErrorLogPath() string {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return ""
+	}
+	base := strings.ToLower(filepath.Base(exe))
+	if strings.HasSuffix(base, ".test") || strings.HasSuffix(base, ".test.exe") {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil && resolved != "" {
+		exe = resolved
+	}
+	return filepath.Join(filepath.Dir(exe), "sub2proxy-error.log")
+}

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"sub2proxy/internal/model"
 	"sub2proxy/internal/tui/components"
@@ -46,11 +45,15 @@ func (m *AppModel) settingsRows() []settingRow {
 		{key: "default_auth_mode", label: m.tr("Default Auth Mode", "默认认证方式"), value: nonEmpty(s.DefaultAuthMode, "none"), hint: "none / shared / random"},
 		{key: "default_auth_username", label: m.tr("Default Auth User", "默认认证用户名"), value: nonEmpty(s.DefaultAuthUsername, m.tr("(empty)", "(空)")), hint: m.tr("Used for shared auth", "shared 认证时使用")},
 		{key: "default_auth_password", label: m.tr("Default Auth Pass", "默认认证密码"), value: m.maskOrEmpty(s.DefaultAuthPassword), hint: m.tr("Used for shared auth", "shared 认证时使用")},
-		{key: "probe_test_url", label: m.tr("Probe Test URL", "测速目标 URL"), value: s.ProbeTestURL, hint: m.tr("Delay test target URL", "延迟测试使用的目标地址")},
+		{key: "probe_test_url", label: m.tr("Probe Test URL", "测速目标 URL"), value: s.ProbeTestURL, hint: m.tr("Primary delay/health URL", "主测速与健康检查目标地址")},
+		{key: "probe_fallback_urls", label: m.tr("Probe Fallback URLs", "测活备用 URL"), value: Truncate(nonEmpty(s.ProbeFallbackURLs, m.tr("(none)", "(无)")), 32), hint: m.tr("Comma-separated fallback URLs", "逗号分隔，任一通过即判定存活")},
 		{key: "probe_timeout_ms", label: m.tr("Probe Timeout (ms)", "测速超时 (ms)"), value: strconv.Itoa(s.ProbeTimeoutMS), hint: m.tr("Per-node probe timeout", "单节点探测超时毫秒数")},
 		{key: "probe_concurrency", label: m.tr("Probe Concurrency", "测速并发数"), value: strconv.Itoa(s.ProbeConcurrency), hint: m.tr("Concurrent probe workers", "并发探测协程数")},
 		{key: "exit_ip_url", label: m.tr("Exit IP Geo URL", "出口 IP 归属 API"), value: s.ExitIPURL, hint: m.tr("Exit IP / Country / ASN API", "探测出口 IP / 国家 / ASN 接口")},
-		{key: "health_check_interval_sec", label: m.tr("Health Watchdog (s)", "健康巡检周期 (秒)"), value: strconv.Itoa(s.HealthCheckIntervalSec), hint: m.tr("0 = disabled", "0 = 关闭自动巡检")},
+		{key: "health_check_interval_sec", label: m.tr("Health Watchdog (s)", "健康巡检周期 (秒)"), value: strconv.Itoa(s.HealthCheckIntervalSec), hint: m.tr("0 = disabled (e.g. 180)", "0 = 关闭自动巡检（建议 180）")},
+		{key: "auto_disable_dead_ports", label: m.tr("Auto-Close Dead Ports", "失效自动关闭端口"), value: m.fmtBoolOnOff(s.AutoDisableDeadPorts), hint: m.tr("Close port after consecutive fails", "连续失败达阈值后自动关闭并写日志")},
+		{key: "dead_port_fail_threshold", label: m.tr("Dead Fail Threshold", "连续失败关闭阈值"), value: strconv.Itoa(s.DeadPortFailThreshold), hint: m.tr("Consecutive fails before closing", "防误判：连续失败 N 次才关闭端口")},
+		{key: "auto_recover_ports", label: m.tr("Auto-Recover Ports", "恢复自动重开端口"), value: m.fmtBoolOnOff(s.AutoRecoverPorts), hint: m.tr("Reopen auto-closed port if alive", "失效节点恢复后自动在原端口重开")},
 		{key: "feed_api_enabled", label: m.tr("HTTP Feed API", "本地 HTTP Feed 接口"), value: m.fmtBoolOnOff(s.FeedAPIEnabled), hint: m.tr("Read-only /proxies.csv / .json", "只读 /proxies.csv / .json")},
 		{key: "feed_api_listen", label: m.tr("Feed API Listen", "Feed 接口监听"), value: nonEmpty(s.FeedAPIListen, "127.0.0.1:38470"), hint: m.tr("Loopback bind address", "本地回环监听地址")},
 		{key: "tui_quit_behavior", label: m.tr("TUI Quit Behavior", "TUI 退出行为"), value: nonEmpty(s.TUIQuitBehavior, "ask"), hint: m.tr("ask / detach / stop", "ask (询问) / detach (分离) / stop (停止)")},
@@ -118,38 +121,6 @@ func (m *AppModel) handleLogSearchKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	return m, nil
-}
-
-func (m *AppModel) handleSystemKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	// Sub-view switching works across all 3 system sub-views
-	switch msg.String() {
-	case "[":
-		m.systemSubTab = (m.systemSubTab + 2) % 3
-		return m, m.reloadCurrentSystemSubTab()
-	case "]":
-		m.systemSubTab = (m.systemSubTab + 1) % 3
-		return m, m.reloadCurrentSystemSubTab()
-	}
-
-	switch m.systemSubTab {
-	case 0:
-		return m.handleLogsSubViewKey(msg)
-	case 1:
-		return m.handleConnsSubViewKey(msg)
-	default:
-		return m.handleSettingsSubViewKey(msg)
-	}
-}
-
-func (m *AppModel) reloadCurrentSystemSubTab() tea.Cmd {
-	switch m.systemSubTab {
-	case 0:
-		return m.loadLogsCmd()
-	case 1:
-		return m.loadConnsCmd()
-	default:
-		return tea.Batch(m.loadSettingsCmd(), m.loadExportTargetsCmd())
-	}
 }
 
 func (m *AppModel) handleLogsSubViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -296,37 +267,6 @@ func (m *AppModel) handleSettingsSubViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd)
 		)
 	}
 	return m, nil
-}
-
-func (m *AppModel) renderSystemView(w, h int) string {
-	subTabs := []string{
-		m.trf("Logs (%d)", "日志 (%d)", len(m.logs)),
-		m.trf("Connections (%d)", "活跃连接 (%d)", len(m.conns)),
-		m.trf("Settings & Auto-Exports (%d)", "设置与自动导出 (%d)", len(m.exportTargets)),
-	}
-	var pills []string
-	for i, lbl := range subTabs {
-		if i == m.systemSubTab {
-			pills = append(pills, styleSubTabActive.Render(lbl))
-		} else {
-			pills = append(pills, styleSubTabInactive.Render(lbl))
-		}
-	}
-	subBar := strings.Join(pills, " ") + "   " + styleMuted.Render(m.tr("Switch sub-view: [ / ]", "切换子视图: [ / ]"))
-	barLine := lipgloss.NewStyle().Width(w).MaxWidth(w).Render(subBar)
-
-	bodyH := h - 1
-	if bodyH < 5 {
-		bodyH = 5
-	}
-	switch m.systemSubTab {
-	case 0:
-		return barLine + "\n" + m.renderLogsSubView(w, bodyH)
-	case 1:
-		return barLine + "\n" + m.renderConnsSubView(w, bodyH)
-	default:
-		return barLine + "\n" + m.renderSettingsSubView(w, bodyH)
-	}
 }
 
 func (m *AppModel) renderLogsSubView(w, h int) string {
@@ -614,6 +554,12 @@ func (m *AppModel) quickEditSetting(key string) (tea.Model, tea.Cmd) {
 	case "auto_group_on_sync":
 		s.AutoGroupOnSync = !s.AutoGroupOnSync
 		return m, m.saveSettingsCmd(s, false)
+	case "auto_disable_dead_ports":
+		s.AutoDisableDeadPorts = !s.AutoDisableDeadPorts
+		return m, m.saveSettingsCmd(s, false)
+	case "auto_recover_ports":
+		s.AutoRecoverPorts = !s.AutoRecoverPorts
+		return m, m.saveSettingsCmd(s, false)
 	case "engine_mode":
 		if s.EngineMode == "external" {
 			s.EngineMode = "embedded"
@@ -660,6 +606,8 @@ func (m *AppModel) quickEditSetting(key string) (tea.Model, tea.Cmd) {
 			curVal = s.DefaultAuthPassword
 		case "probe_test_url":
 			curVal = s.ProbeTestURL
+		case "probe_fallback_urls":
+			curVal = s.ProbeFallbackURLs
 		case "probe_timeout_ms":
 			curVal = strconv.Itoa(s.ProbeTimeoutMS)
 		case "probe_concurrency":
@@ -668,6 +616,8 @@ func (m *AppModel) quickEditSetting(key string) (tea.Model, tea.Cmd) {
 			curVal = s.ExitIPURL
 		case "health_check_interval_sec":
 			curVal = strconv.Itoa(s.HealthCheckIntervalSec)
+		case "dead_port_fail_threshold":
+			curVal = strconv.Itoa(s.DeadPortFailThreshold)
 		case "feed_api_listen":
 			curVal = s.FeedAPIListen
 		case "builtin_junk_regex":
@@ -732,10 +682,14 @@ func (m *AppModel) openSettingsFormModal() {
 		{Key: "default_auth_username", Label: m.tr("Default Auth User", "默认认证用户名"), Kind: components.FieldText, Value: s.DefaultAuthUsername},
 		{Key: "default_auth_password", Label: m.tr("Default Auth Pass", "默认认证密码"), Kind: components.FieldText, Value: s.DefaultAuthPassword},
 		{Key: "probe_test_url", Label: m.tr("Probe Test URL", "测速目标 URL"), Kind: components.FieldText, Value: s.ProbeTestURL},
+		{Key: "probe_fallback_urls", Label: m.tr("Probe Fallback URLs", "测活备用 URL"), Kind: components.FieldText, Value: s.ProbeFallbackURLs},
 		{Key: "probe_timeout_ms", Label: m.tr("Probe Timeout (ms)", "测速超时 (ms)"), Kind: components.FieldText, Value: strconv.Itoa(s.ProbeTimeoutMS)},
 		{Key: "probe_concurrency", Label: m.tr("Probe Concurrency", "测速并发数"), Kind: components.FieldText, Value: strconv.Itoa(s.ProbeConcurrency)},
 		{Key: "exit_ip_url", Label: m.tr("Exit IP Geo URL", "出口 IP 归属 API"), Kind: components.FieldText, Value: s.ExitIPURL},
 		{Key: "health_check_interval_sec", Label: m.tr("Health Watchdog (s)", "健康巡检周期 (秒)"), Kind: components.FieldText, Value: strconv.Itoa(s.HealthCheckIntervalSec)},
+		{Key: "auto_disable_dead_ports", Label: m.tr("Auto-Close Dead Ports", "失效自动关闭端口"), Kind: components.FieldToggle, BoolValue: s.AutoDisableDeadPorts},
+		{Key: "dead_port_fail_threshold", Label: m.tr("Dead Fail Threshold", "连续失败关闭阈值"), Kind: components.FieldText, Value: strconv.Itoa(s.DeadPortFailThreshold)},
+		{Key: "auto_recover_ports", Label: m.tr("Auto-Recover Ports", "恢复自动重开端口"), Kind: components.FieldToggle, BoolValue: s.AutoRecoverPorts},
 		{Key: "feed_api_enabled", Label: m.tr("Enable Feed API", "启用 Feed 接口"), Kind: components.FieldToggle, BoolValue: s.FeedAPIEnabled},
 		{Key: "feed_api_listen", Label: m.tr("Feed API Listen", "Feed 接口监听"), Kind: components.FieldText, Value: nonEmpty(s.FeedAPIListen, "127.0.0.1:38470")},
 		{Key: "tui_quit_behavior", Label: m.tr("TUI Quit Behavior", "TUI 退出行为"), Kind: components.FieldSelect, Value: nonEmpty(s.TUIQuitBehavior, "ask"), Options: []components.SelectOption{
@@ -768,6 +722,11 @@ func (m *AppModel) submitSettingsForm(fm *components.FormModal) (tea.Model, tea.
 		fm.ErrorMsg = err.Error()
 		return m, nil
 	}
+	failThresh, err := fm.Int("dead_port_fail_threshold", m.settings.DeadPortFailThreshold)
+	if err != nil || failThresh <= 0 {
+		fm.ErrorMsg = m.tr("Dead fail threshold must be >= 1", "连续失败关闭阈值必须 >= 1")
+		return m, nil
+	}
 	junkRegex := fm.String("builtin_junk_regex")
 	if junkRegex == "" {
 		junkRegex = model.DefaultBuiltinJunkRegex
@@ -784,10 +743,14 @@ func (m *AppModel) submitSettingsForm(fm *components.FormModal) (tea.Model, tea.
 		DefaultAuthUsername:    fm.String("default_auth_username"),
 		DefaultAuthPassword:    fm.RawString("default_auth_password"),
 		ProbeTestURL:           fm.String("probe_test_url"),
+		ProbeFallbackURLs:      fm.String("probe_fallback_urls"),
 		ProbeTimeoutMS:         timeoutMS,
 		ProbeConcurrency:       conc,
 		ExitIPURL:              fm.String("exit_ip_url"),
 		HealthCheckIntervalSec: hcSec,
+		AutoDisableDeadPorts:   fm.Bool("auto_disable_dead_ports"),
+		DeadPortFailThreshold:  failThresh,
+		AutoRecoverPorts:       fm.Bool("auto_recover_ports"),
 		FeedAPIEnabled:         fm.Bool("feed_api_enabled"),
 		FeedAPIListen:          fm.String("feed_api_listen"),
 		TUIQuitBehavior:        fm.String("tui_quit_behavior"),
@@ -816,6 +779,8 @@ func (m *AppModel) submitSingleSettingForm(fm *components.FormModal) (tea.Model,
 		s.DefaultAuthPassword = fm.RawString("value")
 	case "probe_test_url":
 		s.ProbeTestURL = val
+	case "probe_fallback_urls":
+		s.ProbeFallbackURLs = val
 	case "probe_timeout_ms":
 		n, err := strconv.Atoi(val)
 		if err != nil || n <= 0 {
@@ -839,6 +804,13 @@ func (m *AppModel) submitSingleSettingForm(fm *components.FormModal) (tea.Model,
 			return m, nil
 		}
 		s.HealthCheckIntervalSec = n
+	case "dead_port_fail_threshold":
+		n, err := strconv.Atoi(val)
+		if err != nil || n <= 0 {
+			fm.ErrorMsg = m.tr("Dead fail threshold must be >= 1", "连续失败关闭阈值必须 >= 1")
+			return m, nil
+		}
+		s.DeadPortFailThreshold = n
 	case "feed_api_listen":
 		s.FeedAPIListen = val
 	case "builtin_junk_regex":

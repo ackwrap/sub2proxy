@@ -734,3 +734,130 @@ func TestWatchdogLifecycle(t *testing.T) {
 	}
 	_ = fmt.Sprint("watchdog ok")
 }
+
+func TestHealthGuardianFallbackThresholdCircuitBreakerAndLogs(t *testing.T) {
+	st, _ := openProbeTestStore(t)
+
+	// 1. Multi-URL fallback: primary returns 503, fallback returns 204 -> binding passes!
+	primaryBad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer primaryBad.Close()
+	fallbackGood := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer fallbackGood.Close()
+
+	_, httpProxyPort := startMockHTTPProxy(t, "", "")
+
+	p, err := st.CreateProxyPool(model.ProxyPoolRequest{
+		Name: "guardian-pool", Kind: "batch", SourceType: "all", Protocol: "http", Listen: "127.0.0.1", StartPort: httpProxyPort,
+	})
+	if err != nil {
+		t.Fatalf("create pool: %v", err)
+	}
+	deadPort1 := reserveClosedPort(t)
+	if err := st.ReplacePoolBindings(p.ID, []model.PortBinding{
+		{PoolID: p.ID, Port: httpProxyPort, Protocol: "http", Listen: "127.0.0.1", TargetType: "node", TargetRef: "uid-ok", Enabled: true},
+		{PoolID: p.ID, Port: deadPort1, Protocol: "http", Listen: "127.0.0.1", TargetType: "node", TargetRef: "uid-dead", Enabled: true},
+	}); err != nil {
+		t.Fatalf("replace bindings: %v", err)
+	}
+
+	settings, _ := st.GetSettings()
+	settings.ProbeTestURL = primaryBad.URL
+	settings.ProbeFallbackURLs = fallbackGood.URL
+	settings.ProbeTimeoutMS = 2000
+	settings.AutoDisableDeadPorts = true
+	settings.DeadPortFailThreshold = 3
+	if err := st.SaveSettings(settings); err != nil {
+		t.Fatalf("save settings: %v", err)
+	}
+
+	var (
+		logMu   sync.Mutex
+		logMsgs []string
+	)
+	svc := NewService(st, nil, nil, nil, nil)
+	svc.SetLogger(func(level, module, msg string) {
+		logMu.Lock()
+		logMsgs = append(logMsgs, fmt.Sprintf("[%s][%s] %s", level, module, msg))
+		logMu.Unlock()
+	})
+
+	// Round 1 & Round 2: dead port gets strikes 1/3 and 2/3, MUST remain enabled; ok port passes via fallback URL.
+	for round := 1; round <= 2; round++ {
+		if _, err := svc.Run(context.Background(), model.ProbeRequest{Mode: "verify", All: true}); err != nil {
+			t.Fatalf("round %d verify: %v", round, err)
+		}
+		bindings, _ := st.ListPortBindings(p.ID)
+		for _, b := range bindings {
+			if b.Port == httpProxyPort {
+				if b.VerifyStatus != "ok" || b.ConsecutiveFailures != 0 || !b.Enabled {
+					t.Fatalf("round %d: expected ok port via fallback URL, got %+v", round, b)
+				}
+			} else if b.Port == deadPort1 {
+				if !b.Enabled || b.AutoDisabled || b.ConsecutiveFailures != round {
+					t.Fatalf("round %d: expected dead port still open with %d strikes, got %+v", round, round, b)
+				}
+			}
+		}
+	}
+
+	// Round 3: dead port reaches 3/3 -> auto-closed (enabled=false, auto_disabled=true) + error logged.
+	if _, err := svc.Run(context.Background(), model.ProbeRequest{Mode: "verify", All: true}); err != nil {
+		t.Fatalf("round 3 verify: %v", err)
+	}
+	bindings, _ := st.ListPortBindings(p.ID)
+	for _, b := range bindings {
+		if b.Port == deadPort1 {
+			if b.Enabled || !b.AutoDisabled || b.ConsecutiveFailures != 3 {
+				t.Fatalf("round 3: expected dead port auto-disabled at 3 strikes, got %+v", b)
+			}
+		}
+	}
+
+	// Circuit breaker test: 3 closed ports fail simultaneously -> 0 strikes incremented, all stay enabled!
+	pCB, err := st.CreateProxyPool(model.ProxyPoolRequest{
+		Name: "cb-pool", Kind: "batch", SourceType: "all", Protocol: "http", Listen: "127.0.0.1", StartPort: 25000,
+	})
+	if err != nil {
+		t.Fatalf("create cb pool: %v", err)
+	}
+	cp1, cp2, cp3 := reserveClosedPort(t), reserveClosedPort(t), reserveClosedPort(t)
+	if err := st.ReplacePoolBindings(pCB.ID, []model.PortBinding{
+		{PoolID: pCB.ID, Port: cp1, Protocol: "http", Listen: "127.0.0.1", TargetType: "node", TargetRef: "cb-1", Enabled: true},
+		{PoolID: pCB.ID, Port: cp2, Protocol: "http", Listen: "127.0.0.1", TargetType: "node", TargetRef: "cb-2", Enabled: true},
+		{PoolID: pCB.ID, Port: cp3, Protocol: "http", Listen: "127.0.0.1", TargetType: "node", TargetRef: "cb-3", Enabled: true},
+	}); err != nil {
+		t.Fatalf("replace cb bindings: %v", err)
+	}
+	if _, err := svc.Run(context.Background(), model.ProbeRequest{Mode: "verify", PoolID: pCB.ID}); err != nil {
+		t.Fatalf("circuit breaker verify: %v", err)
+	}
+	cbBindings, _ := st.ListPortBindings(pCB.ID)
+	for _, b := range cbBindings {
+		if !b.Enabled || b.AutoDisabled || b.ConsecutiveFailures != 0 {
+			t.Fatalf("expected circuit breaker to keep port open with 0 strikes, got %+v", b)
+		}
+	}
+
+	// Verify guardian logs captured strikes, auto-close, and circuit breaker.
+	joined := strings.Join(logMsgs, "\n")
+	for _, want := range []string{"health check failed (1/3)", "auto-closing local port", "circuit breaker tripped"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected guardian log containing %q, got:\n%s", want, joined)
+		}
+	}
+}
+
+func reserveClosedPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}

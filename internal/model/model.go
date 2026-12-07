@@ -290,10 +290,12 @@ type PortBinding struct {
 	ExitASN          string `json:"exit_asn,omitempty"`
 	Username         string `json:"username"`
 	Password         string `json:"password"`
-	VerifyStatus     string `json:"verify_status"` // unknown, ok, error
-	VerifyLatencyMS  int    `json:"verify_latency_ms"`
-	LastVerifiedAt   int64  `json:"last_verified_at"`
-	Enabled          bool   `json:"enabled"`
+	VerifyStatus        string `json:"verify_status"` // unknown, ok, error
+	VerifyLatencyMS     int    `json:"verify_latency_ms"`
+	LastVerifiedAt      int64  `json:"last_verified_at"`
+	ConsecutiveFailures int    `json:"consecutive_failures,omitempty"`
+	AutoDisabled        bool   `json:"auto_disabled,omitempty"`
+	Enabled             bool   `json:"enabled"`
 	CreatedAt        int64  `json:"created_at"`
 	UpdatedAt        int64  `json:"updated_at"`
 }
@@ -421,6 +423,9 @@ type RegionalLaunchResult struct {
 	Bindings            []PortBinding   `json:"bindings"`
 }
 
+// DefaultProbeFallbackURLs are backup lightweight 204/success endpoints tried before marking a node/port failed.
+const DefaultProbeFallbackURLs = "https://cp.cloudflare.com/generate_204,https://www.apple.com/library/test/success.html"
+
 // Settings holds persisted global configuration.
 type Settings struct {
 	EngineMode             string `json:"engine_mode"` // embedded, external
@@ -433,10 +438,14 @@ type Settings struct {
 	DefaultAuthUsername    string `json:"default_auth_username"`
 	DefaultAuthPassword    string `json:"default_auth_password"`
 	ProbeTestURL           string `json:"probe_test_url"`
+	ProbeFallbackURLs      string `json:"probe_fallback_urls"`
 	ProbeTimeoutMS         int    `json:"probe_timeout_ms"`
 	ProbeConcurrency       int    `json:"probe_concurrency"`
 	ExitIPURL              string `json:"exit_ip_url"`
 	HealthCheckIntervalSec int    `json:"health_check_interval_sec"`
+	AutoDisableDeadPorts   bool   `json:"auto_disable_dead_ports"`
+	DeadPortFailThreshold  int    `json:"dead_port_fail_threshold"`
+	AutoRecoverPorts       bool   `json:"auto_recover_ports"`
 	FeedAPIEnabled         bool   `json:"feed_api_enabled"`
 	FeedAPIListen          string `json:"feed_api_listen"`
 	TUIQuitBehavior        string `json:"tui_quit_behavior"` // ask, detach, stop
@@ -455,10 +464,14 @@ func DefaultSettings() Settings {
 		DefaultProtocol:        "mixed",
 		DefaultAuthMode:        "none",
 		ProbeTestURL:           "https://www.gstatic.com/generate_204",
+		ProbeFallbackURLs:      DefaultProbeFallbackURLs,
 		ProbeTimeoutMS:         5000,
 		ProbeConcurrency:       10,
 		ExitIPURL:              "https://api.ip.sb/geoip",
 		HealthCheckIntervalSec: 0,
+		AutoDisableDeadPorts:   true,
+		DeadPortFailThreshold:  3,
+		AutoRecoverPorts:       true,
 		FeedAPIEnabled:         false,
 		FeedAPIListen:          "127.0.0.1:38470",
 		TUIQuitBehavior:        "ask",

@@ -1068,8 +1068,14 @@ func (s *Service) planBindingSlotsLocked(
 			return nil, fmt.Errorf("pool: exhausted available ports starting from %d", pool.StartPort)
 		}
 		prev := existing[b.Slot()]
+		if prev.AutoDisabled && overrides[b.Slot()].Enabled == nil && pool.Enabled {
+			b.Enabled = false
+			b.AutoDisabled = true
+			b.ConsecutiveFailures = prev.ConsecutiveFailures
+		}
 		if b.SameListener(prev) {
 			b.VerifyStatus, b.VerifyLatencyMS, b.LastVerifiedAt = prev.VerifyStatus, prev.VerifyLatencyMS, prev.LastVerifiedAt
+			b.ConsecutiveFailures, b.AutoDisabled = prev.ConsecutiveFailures, prev.AutoDisabled
 		}
 	}
 	result.PlannedCount = len(result.Bindings)

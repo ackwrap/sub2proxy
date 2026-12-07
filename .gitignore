@@ -9,3 +9,4 @@ daemon.runtime.json
 runtime/
 exports/
 backups/
+sub2proxy-error.log*

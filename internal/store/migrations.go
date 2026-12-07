@@ -259,6 +259,14 @@ var migrations = []migration{
 			'(?i)(剩余流量|剩余|套餐到期|到期|过期|距离下次|重置|流量|官网|网址|域名|防失联|失联|公告|通知|客服|续费|充值|邀请|返利|群组|电报|频道|教程|更新订阅|订阅更新|禁止|说明|欢迎|试用|测试节点|维护中|故障|暂不可用|已下线|\b(traffic|expire|expired|remaining|reset\s*day|website|official|notice|announcement|support|telegram|tg\s*group|channel|renew|recharge|invite|tutorial|update\s*sub|maintenance|offline|invalid)\b)';`,
 		},
 	},
+	{
+		version: 5,
+		name:    "port binding health guardian state",
+		stmts: []string{
+			`ALTER TABLE port_bindings ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0;`,
+			`ALTER TABLE port_bindings ADD COLUMN auto_disabled INTEGER NOT NULL DEFAULT 0;`,
+		},
+	},
 }
 
 func (s *Store) migrate() error {

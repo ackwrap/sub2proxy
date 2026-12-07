@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -35,9 +36,33 @@ type cliContext struct {
 }
 
 func main() {
+	defer func() {
+		if r := recover(); r != nil {
+			fallback := ""
+			if p, err := paths.Resolve(""); err == nil {
+				fallback = p.ErrorLogPath()
+			}
+			msg := fmt.Sprintf("panic: %v\n%s", r, string(debug.Stack()))
+			logPath := daemon.AppendErrorLog(paths.ExeErrorLogPath(), fallback, "cli", "panic", msg)
+			fmt.Fprintf(os.Stderr, "Fatal panic: %v\n", r)
+			if logPath != "" {
+				fmt.Fprintf(os.Stderr, "Error log: %s\n", logPath)
+			}
+			os.Exit(2)
+		}
+	}()
+
 	cmd := newRootCmd()
 	if err := cmd.Execute(); err != nil {
+		fallback := ""
+		if p, pErr := paths.Resolve(""); pErr == nil {
+			fallback = p.ErrorLogPath()
+		}
+		logPath := daemon.AppendErrorLog(paths.ExeErrorLogPath(), fallback, "cli", "cmd", err.Error())
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		if logPath != "" {
+			fmt.Fprintf(os.Stderr, "Error log: %s\n", logPath)
+		}
 		os.Exit(1)
 	}
 }

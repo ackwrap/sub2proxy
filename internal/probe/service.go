@@ -22,11 +22,16 @@ import (
 )
 
 const (
-	defaultProbeConcurrency = 10
-	defaultProbeTimeoutMS   = 5000
-	defaultProbeTestURL     = "https://www.gstatic.com/generate_204"
-	defaultExitIPURL        = "https://api.ip.sb/geoip"
-	maxExitIPBodyBytes      = 64 * 1024
+	defaultProbeConcurrency       = 10
+	defaultProbeTimeoutMS         = 5000
+	defaultProbeTestURL           = "https://www.gstatic.com/generate_204"
+	defaultExitIPURL              = "https://api.ip.sb/geoip"
+	defaultDeadPortFailThreshold  = 3
+	watchdogMaxConcurrency        = 5
+	watchdogMinTimeoutMS          = 6000
+	circuitBreakerMinBindings     = 3
+	circuitBreakerFailPercent     = 80
+	maxExitIPBodyBytes            = 64 * 1024
 )
 
 // GroupResolver resolves the nodes belonging to a node group.
@@ -58,6 +63,7 @@ type Service struct {
 	groups         GroupResolver
 	onEvent        func(eventType string, data any)
 	onStateChanged func()
+	onLog          func(level, module, msg string)
 
 	mu                  sync.Mutex
 	watchdogBaseCtx     context.Context
@@ -65,6 +71,22 @@ type Service struct {
 	watchdogDone        chan struct{}
 	watchdogIntervalSec int
 	watchdogIntervalSet bool
+}
+
+// SetLogger attaches a structured log sink (used to write health guardian transitions to daemon logs & sub2proxy-error.log).
+func (s *Service) SetLogger(fn func(level, module, msg string)) {
+	s.mu.Lock()
+	s.onLog = fn
+	s.mu.Unlock()
+}
+
+func (s *Service) emitLog(level, module, format string, args ...any) {
+	s.mu.Lock()
+	fn := s.onLog
+	s.mu.Unlock()
+	if fn != nil {
+		fn(level, module, fmt.Sprintf(format, args...))
+	}
 }
 
 // NewService creates a probe and health watchdog service.
@@ -118,6 +140,7 @@ func (s *Service) Run(ctx context.Context, req model.ProbeRequest) (*model.Probe
 	if testURL == "" {
 		testURL = defaultProbeTestURL
 	}
+	probeURLs := buildProbeURLs(testURL, settings.ProbeFallbackURLs)
 	exitIPURL := strings.TrimSpace(settings.ExitIPURL)
 	if exitIPURL == "" {
 		exitIPURL = defaultExitIPURL
@@ -126,11 +149,11 @@ func (s *Service) Run(ctx context.Context, req model.ProbeRequest) (*model.Probe
 	var summary *model.ProbeSummary
 	switch mode {
 	case "delay":
-		summary, err = s.runDelayProbe(ctx, req, testURL, timeoutMS, concurrency)
+		summary, err = s.runDelayProbe(ctx, req, probeURLs, timeoutMS, concurrency)
 	case "tcping":
 		summary, err = s.runTCPingProbe(ctx, req, timeout, concurrency)
 	case "verify":
-		summary, err = s.runVerifyProbe(ctx, req, testURL, timeout, concurrency)
+		summary, err = s.runVerifyProbe(ctx, req, probeURLs, timeout, concurrency, settings)
 	case "exit_ip":
 		summary, err = s.runExitIPProbe(ctx, req, exitIPURL, timeout, concurrency)
 	default:
@@ -146,10 +169,94 @@ func (s *Service) Run(ctx context.Context, req model.ProbeRequest) (*model.Probe
 	return summary, nil
 }
 
+func buildProbeURLs(primary, fallbacksCSV string) []string {
+	primary = strings.TrimSpace(primary)
+	if primary == "" {
+		primary = defaultProbeTestURL
+	}
+	out := []string{primary}
+	seen := map[string]struct{}{primary: {}}
+
+	// When testing against a local loopback server with unchanged default public fallbacks,
+	// avoid hitting external internet URLs during offline/unit tests.
+	if isLoopbackProbeURL(primary) && strings.TrimSpace(fallbacksCSV) == strings.TrimSpace(model.DefaultProbeFallbackURLs) {
+		return out
+	}
+
+	fields := strings.FieldsFunc(fallbacksCSV, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == '\r'
+	})
+	for _, raw := range fields {
+		u := strings.TrimSpace(raw)
+		if u == "" {
+			continue
+		}
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
+		out = append(out, u)
+	}
+	return out
+}
+
+func isLoopbackProbeURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func delayTestWithFallback(ctx context.Context, clashClient *core.ClashClient, tag string, probeURLs []string, timeoutMS int) (int, error) {
+	var lastErr error
+	for _, u := range probeURLs {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		delayMS, err := clashClient.DelayTest(ctx, tag, u, timeoutMS)
+		if err == nil && delayMS > 0 {
+			return delayMS, nil
+		}
+		if err != nil {
+			lastErr = err
+		} else {
+			lastErr = errors.New("zero delay returned")
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("delay test failed")
+	}
+	return 0, lastErr
+}
+
+func verifyBindingWithFallback(ctx context.Context, b model.PortBinding, probeURLs []string, timeout time.Duration) (int, error) {
+	var lastErr error
+	for _, u := range probeURLs {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		latencyMS, err := verifyBindingOnce(ctx, b, u, timeout)
+		if err == nil {
+			return latencyMS, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = errors.New("verify probe failed")
+	}
+	return 0, lastErr
+}
+
 func (s *Service) runDelayProbe(
 	ctx context.Context,
 	req model.ProbeRequest,
-	testURL string,
+	probeURLs []string,
 	timeoutMS int,
 	concurrency int,
 ) (*model.ProbeSummary, error) {
@@ -169,7 +276,7 @@ func (s *Service) runDelayProbe(
 	return s.executePool(ctx, "delay", len(nodes), concurrency, func(idx int) (string, model.ProbeItemResult) {
 		node := nodes[idx]
 		name := node.DisplayName()
-		delayMS, err := clashClient.DelayTest(ctx, core.OutboundTag(node.UID), testURL, timeoutMS)
+		delayMS, err := delayTestWithFallback(ctx, clashClient, core.OutboundTag(node.UID), probeURLs, timeoutMS)
 		now := time.Now().Unix()
 
 		if err == nil && delayMS > 0 {
@@ -185,8 +292,6 @@ func (s *Service) runDelayProbe(
 		errMsg := "delay test failed"
 		if err != nil {
 			errMsg = err.Error()
-		} else if delayMS <= 0 {
-			errMsg = "zero delay returned"
 		}
 		_ = s.store.UpdateNodeProbe(node.UID, "dead", 0, now)
 		return name, model.ProbeItemResult{
@@ -257,36 +362,37 @@ func (s *Service) runTCPingProbe(
 func (s *Service) runVerifyProbe(
 	ctx context.Context,
 	req model.ProbeRequest,
-	testURL string,
+	probeURLs []string,
 	timeout time.Duration,
 	concurrency int,
+	settings model.Settings,
 ) (*model.ProbeSummary, error) {
 	bindings, err := s.resolveTargetBindings(req)
 	if err != nil {
 		return nil, err
 	}
 
-	return s.executePool(ctx, "verify", len(bindings), concurrency, func(idx int) (string, model.ProbeItemResult) {
+	type verifyOutcome struct {
+		binding   model.PortBinding
+		latencyMS int
+		err       error
+	}
+	outcomes := make([]verifyOutcome, len(bindings))
+
+	summary := s.executePool(ctx, "verify", len(bindings), concurrency, func(idx int) (string, model.ProbeItemResult) {
 		b := bindings[idx]
 		label := formatBindingLabel(b)
 		targetID := strconv.FormatInt(b.ID, 10)
-		now := time.Now().Unix()
 
-		latencyMS, err := verifyBindingOnce(ctx, b, testURL, timeout)
-		if err != nil {
-			if ctx.Err() == nil {
-				_ = s.store.UpdatePortBindingVerify(b.ID, "error", 0, now)
-			}
+		latencyMS, pErr := verifyBindingWithFallback(ctx, b, probeURLs, timeout)
+		outcomes[idx] = verifyOutcome{binding: b, latencyMS: latencyMS, err: pErr}
+		if pErr != nil {
 			return label, model.ProbeItemResult{
 				Target:  targetID,
 				Name:    label,
 				Success: false,
-				Error:   err.Error(),
+				Error:   pErr.Error(),
 			}
-		}
-
-		if ctx.Err() == nil {
-			_ = s.store.UpdatePortBindingVerify(b.ID, "ok", latencyMS, now)
 		}
 		return label, model.ProbeItemResult{
 			Target:    targetID,
@@ -294,7 +400,156 @@ func (s *Service) runVerifyProbe(
 			Success:   true,
 			LatencyMS: latencyMS,
 		}
-	}), nil
+	})
+
+	if ctx.Err() != nil {
+		return summary, nil
+	}
+
+	now := time.Now().Unix()
+	threshold := settings.DeadPortFailThreshold
+	if threshold <= 0 {
+		threshold = defaultDeadPortFailThreshold
+	}
+
+	// Anti-false-positive Layer 2: Global outage circuit breaker.
+	// If >=80% of tested ports fail simultaneously (with >=3 ports tested), suspect local network outage
+	// and do NOT increment failure strikes or close any ports.
+	circuitTripped := len(outcomes) >= circuitBreakerMinBindings &&
+		summary.Failed*100 >= len(outcomes)*circuitBreakerFailPercent
+
+	if circuitTripped {
+		s.emitLog("warn", "probe.guardian",
+			"circuit breaker tripped: %d/%d local proxy ports failed simultaneously (suspected local network outage); keeping all ports open without incrementing failure strikes",
+			summary.Failed, len(outcomes))
+		return summary, nil
+	}
+
+	// Anti-false-positive Layer 3: Consecutive failure threshold + auto-disable dead ports.
+	for _, oc := range outcomes {
+		b := oc.binding
+		addr := net.JoinHostPort(b.Listen, strconv.Itoa(b.Port))
+		targetName := strings.TrimSpace(b.TargetName)
+		if targetName == "" {
+			targetName = b.TargetRef
+		}
+		if oc.err == nil {
+			if b.ConsecutiveFailures > 0 {
+				s.emitLog("info", "probe.guardian",
+					"port %s (%s) recovered (%dms); reset consecutive failures (%d -> 0)",
+					addr, targetName, oc.latencyMS, b.ConsecutiveFailures)
+			}
+			_ = s.store.UpdatePortBindingHealth(b.ID, "ok", oc.latencyMS, now, 0, false, true)
+			continue
+		}
+
+		strikes := b.ConsecutiveFailures + 1
+		if settings.AutoDisableDeadPorts && strikes >= threshold {
+			_ = s.store.UpdatePortBindingHealth(b.ID, "error", 0, now, strikes, true, false)
+			s.emitLog("error", "probe.guardian",
+				"port %s (%s) failed %d/%d consecutive checks (%v); auto-closing local port",
+				addr, targetName, strikes, threshold, oc.err)
+		} else {
+			_ = s.store.UpdatePortBindingHealth(b.ID, "error", 0, now, strikes, false, true)
+			s.emitLog("warn", "probe.guardian",
+				"port %s (%s) health check failed (%d/%d): %v; keeping port open pending threshold",
+				addr, targetName, strikes, threshold, oc.err)
+		}
+	}
+
+	// Layer 4: Auto-recovery sweep for auto-disabled bindings (only on full sweep when enabled).
+	if req.All && settings.AutoRecoverPorts {
+		recovered := s.probeAutoDisabledForRecovery(ctx, probeURLs, int(timeout.Milliseconds()), concurrency)
+		if recovered > 0 && summary.Total == 0 {
+			summary.Total = recovered
+			summary.Succeeded = recovered
+		}
+	}
+
+	return summary, nil
+}
+
+func (s *Service) probeAutoDisabledForRecovery(
+	ctx context.Context,
+	probeURLs []string,
+	timeoutMS int,
+	concurrency int,
+) int {
+	if s.coreMgr == nil {
+		return 0
+	}
+	clashClient := s.coreMgr.ClashClient()
+	if clashClient == nil {
+		return 0
+	}
+	allBindings, err := s.store.ListPortBindings(0)
+	if err != nil {
+		return 0
+	}
+	var paused []model.PortBinding
+	for _, b := range allBindings {
+		if b.AutoDisabled && !b.Enabled {
+			paused = append(paused, b)
+		}
+	}
+	if len(paused) == 0 {
+		return 0
+	}
+	if timeoutMS <= 0 {
+		timeoutMS = defaultProbeTimeoutMS
+	}
+
+	var (
+		mu        sync.Mutex
+		recovered int
+	)
+	now := time.Now().Unix()
+	_ = s.executePool(ctx, "recover", len(paused), concurrency, func(idx int) (string, model.ProbeItemResult) {
+		b := paused[idx]
+		label := formatBindingLabel(b)
+		tag, ok := bindingOutboundTag(b)
+		if !ok {
+			return label, model.ProbeItemResult{Target: strconv.FormatInt(b.ID, 10), Name: label, Success: false, Error: "unsupported target"}
+		}
+		delayMS, err := delayTestWithFallback(ctx, clashClient, tag, probeURLs, timeoutMS)
+		if err != nil || delayMS <= 0 {
+			return label, model.ProbeItemResult{Target: strconv.FormatInt(b.ID, 10), Name: label, Success: false}
+		}
+		if ctx.Err() == nil {
+			_ = s.store.UpdatePortBindingHealth(b.ID, "ok", delayMS, now, 0, false, true)
+			addr := net.JoinHostPort(b.Listen, strconv.Itoa(b.Port))
+			targetName := strings.TrimSpace(b.TargetName)
+			if targetName == "" {
+				targetName = b.TargetRef
+			}
+			s.emitLog("info", "probe.guardian",
+				"port %s (%s) passed recovery check (%dms); auto-reopening local port",
+				addr, targetName, delayMS)
+			mu.Lock()
+			recovered++
+			mu.Unlock()
+		}
+		return label, model.ProbeItemResult{Target: strconv.FormatInt(b.ID, 10), Name: label, Success: true, LatencyMS: delayMS}
+	})
+	return recovered
+}
+
+func bindingOutboundTag(b model.PortBinding) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(b.TargetType)) {
+	case "node":
+		if strings.TrimSpace(b.TargetRef) == "" {
+			return "", false
+		}
+		return core.OutboundTag(strings.TrimSpace(b.TargetRef)), true
+	case "group":
+		gid, err := strconv.ParseInt(strings.TrimSpace(b.TargetRef), 10, 64)
+		if err != nil || gid <= 0 {
+			return "", false
+		}
+		return core.GroupTag(gid), true
+	default:
+		return "", false
+	}
 }
 
 type exitIPTask struct {
@@ -968,11 +1223,33 @@ func (s *Service) restartWatchdogLocked() {
 			case <-wCtx.Done():
 				return
 			case <-ticker.C:
-				_, _ = s.Run(wCtx, model.ProbeRequest{
-					Mode: "verify",
-					All:  true,
-				})
+				s.runWatchdogSweep(wCtx)
 			}
 		}
 	}()
+}
+
+// runWatchdogSweep runs a conservative low-concurrency verification + recovery sweep to avoid self-inflicted false positives.
+func (s *Service) runWatchdogSweep(ctx context.Context) {
+	settings, err := s.store.GetSettings()
+	if err != nil {
+		return
+	}
+	concurrency := settings.ProbeConcurrency
+	if concurrency <= 0 || concurrency > watchdogMaxConcurrency {
+		concurrency = watchdogMaxConcurrency
+	}
+	timeoutMS := settings.ProbeTimeoutMS
+	if timeoutMS < watchdogMinTimeoutMS {
+		timeoutMS = watchdogMinTimeoutMS
+	}
+	testURL := strings.TrimSpace(settings.ProbeTestURL)
+	if testURL == "" {
+		testURL = defaultProbeTestURL
+	}
+	probeURLs := buildProbeURLs(testURL, settings.ProbeFallbackURLs)
+	summary, err := s.runVerifyProbe(ctx, model.ProbeRequest{Mode: "verify", All: true}, probeURLs, time.Duration(timeoutMS)*time.Millisecond, concurrency, settings)
+	if err == nil && summary != nil && summary.Total > 0 && s.onStateChanged != nil && ctx.Err() == nil {
+		s.onStateChanged()
+	}
 }

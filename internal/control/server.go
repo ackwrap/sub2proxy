@@ -42,10 +42,11 @@ type selectNodeRequest struct {
 // Server serves the daemon control plane HTTP/JSON REST API and WebSocket
 // event hub exclusively on a loopback address with Bearer token auth.
 type Server struct {
-	backend Backend
-	hub     *EventHub
-	token   string
-	handler http.Handler
+	backend   Backend
+	hub       *EventHub
+	token     string
+	handler   http.Handler
+	errLogger func(level, module, msg string)
 
 	mu         sync.Mutex
 	httpServer *http.Server
@@ -71,6 +72,13 @@ func NewServer(backend Backend, token string, hub *EventHub) *Server {
 // Hub returns the EventHub associated with this server.
 func (s *Server) Hub() *EventHub {
 	return s.hub
+}
+
+// SetErrorLogger registers an optional callback invoked whenever an API request returns HTTP >= 400.
+func (s *Server) SetErrorLogger(fn func(level, module, msg string)) {
+	s.mu.Lock()
+	s.errLogger = fn
+	s.mu.Unlock()
 }
 
 // Handler returns the authenticated HTTP handler (useful for testing).
@@ -240,11 +248,72 @@ func (s *Server) buildHandler() http.Handler {
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.isAuthorized(r) {
+			s.logAPIError(r, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
 			writeError(w, NewAPIError(http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token"))
 			return
 		}
-		next.ServeHTTP(w, r)
+		if r.URL.Path == "/api/v1/events" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		rec := &apiErrorRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		if rec.status >= http.StatusBadRequest {
+			code, msg := parseRecordedAPIError(rec.errBuf)
+			s.logAPIError(r, rec.status, code, msg)
+		}
 	})
+}
+
+type apiErrorRecorder struct {
+	http.ResponseWriter
+	status int
+	errBuf []byte
+}
+
+func (r *apiErrorRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *apiErrorRecorder) Write(p []byte) (int, error) {
+	if r.status >= http.StatusBadRequest && len(r.errBuf) < 2048 {
+		rem := 2048 - len(r.errBuf)
+		if len(p) < rem {
+			rem = len(p)
+		}
+		r.errBuf = append(r.errBuf, p[:rem]...)
+	}
+	return r.ResponseWriter.Write(p)
+}
+
+func parseRecordedAPIError(body []byte) (string, string) {
+	var env model.ErrorEnvelope
+	if err := json.Unmarshal(body, &env); err == nil && env.Error.Message != "" {
+		return env.Error.Code, env.Error.Message
+	}
+	return "", strings.TrimSpace(string(body))
+}
+
+func (s *Server) logAPIError(r *http.Request, status int, code, msg string) {
+	s.mu.Lock()
+	fn := s.errLogger
+	s.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	level := "warn"
+	if status >= http.StatusInternalServerError {
+		level = "error"
+	}
+	if msg == "" {
+		msg = http.StatusText(status)
+	}
+	if code != "" {
+		fn(level, "control.api", fmt.Sprintf("%s %s -> %d %s: %s", r.Method, r.URL.Path, status, code, msg))
+	} else {
+		fn(level, "control.api", fmt.Sprintf("%s %s -> %d: %s", r.Method, r.URL.Path, status, msg))
+	}
 }
 
 func (s *Server) isAuthorized(r *http.Request) bool {

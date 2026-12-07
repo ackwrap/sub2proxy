@@ -721,7 +721,9 @@ func TestInitLoadAndRenderAllTabsAtMultipleSizes(t *testing.T) {
 		{"2", TabGroups, "Groups"},
 		{"3", TabNodes, "Nodes"},
 		{"4", TabProxies, "Proxies"},
-		{"5", TabSystem, "Logs"},
+		{"5", TabLogs, "Logs"},
+		{"6", TabConns, "Conns"},
+		{"7", TabSettings, "Settings"},
 	}
 
 	for _, sz := range sizes {
@@ -741,15 +743,7 @@ func TestInitLoadAndRenderAllTabsAtMultipleSizes(t *testing.T) {
 			}
 		}
 
-		// Also verify System sub-tabs (Logs, Connections, Settings) and Nodes Detail Drawer render cleanly
-		sendKey(m, "5")
-		for subIdx := 0; subIdx < 3; subIdx++ {
-			v := m.View()
-			if strings.TrimSpace(v) == "" {
-				t.Fatalf("size %dx%d system subtab %d empty", sz.w, sz.h, subIdx)
-			}
-			sendKey(m, "]")
-		}
+		// Also verify Nodes Detail Drawer renders cleanly
 		sendKey(m, "3")
 		sendKey(m, "enter") // open detail drawer
 		if v := m.View(); !strings.Contains(v, "Node Detail") && sz.w >= 78 {
@@ -761,8 +755,8 @@ func TestInitLoadAndRenderAllTabsAtMultipleSizes(t *testing.T) {
 	// Verify mouse click switches tabs accurately
 	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 	_ = m.View() // populates tabRegions
-	if len(m.tabRegions) != 5 {
-		t.Fatalf("expected 5 tabRegions, got %d", len(m.tabRegions))
+	if len(m.tabRegions) != 7 {
+		t.Fatalf("expected 7 tabRegions, got %d", len(m.tabRegions))
 	}
 	target := m.tabRegions[TabProxies]
 	m.Update(tea.MouseMsg{X: target.start + 1, Y: 2, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
@@ -885,9 +879,7 @@ func TestModalsWorkflowsAndPreviews(t *testing.T) {
 	sendKey(m, "esc")
 
 	// 9. Settings security warning when setting 0.0.0.0 with auth=none
-	sendKey(m, "5")
-	sendKey(m, "]")
-	sendKey(m, "]") // Settings sub-tab
+	execCmd(m, sendKey(m, "7"))
 	sendKey(m, "e")
 	if m.formModal == nil || m.formModal.ID != "settings.edit" {
 		t.Fatalf("expected settings.edit modal open")
@@ -1044,16 +1036,14 @@ func TestDefaultEnglishAndChineseLanguageToggle(t *testing.T) {
 		t.Fatalf("expected default language to be English, got %q", m.settings.Language)
 	}
 	enView := m.View()
-	for _, want := range []string{"CORE:", "RUNNING", "PORTS:", "CONNS:", "AUTO-EXPORT:", "FEED:", "Subs", "Groups", "Nodes", "Proxies", "Logs & Settings"} {
+	for _, want := range []string{"CORE:", "RUNNING", "PORTS:", "CONNS:", "AUTO-EXPORT:", "FEED:", "Subs", "Groups", "Nodes", "Proxies", "Logs", "Conns", "Settings"} {
 		if !strings.Contains(enView, want) {
 			t.Fatalf("expected default English view to contain %q", want)
 		}
 	}
 
-	// 2. Navigate to [5] Logs & Settings -> Settings sub-tab and verify Language is row 0
-	execCmd(m, sendKey(m, "5"))
-	sendKey(m, "]")
-	sendKey(m, "]")
+	// 2. Navigate directly to [7] Settings and verify Language is row 0
+	execCmd(m, sendKey(m, "7"))
 	rows := m.settingsRows()
 	if len(rows) == 0 || rows[0].key != "language" {
 		t.Fatalf("expected first Settings row to be 'language', got %+v", rows)
@@ -1078,13 +1068,13 @@ func TestDefaultEnglishAndChineseLanguageToggle(t *testing.T) {
 	}
 	for _, sz := range sizes {
 		m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
-		for _, k := range []string{"1", "2", "3", "4", "5"} {
+		for _, k := range []string{"1", "2", "3", "4", "5", "6", "7"} {
 			execCmd(m, sendKey(m, k))
 			v := m.View()
 			if strings.TrimSpace(v) == "" {
 				t.Fatalf("zh size %dx%d tab %s rendered empty", sz.w, sz.h, k)
 			}
-			for _, want := range []string{"核心:", "运行中", "订阅", "分组", "节点", "代理池", "日志与设置"} {
+			for _, want := range []string{"核心:", "运行中", "订阅", "分组", "节点", "代理池", "日志", "连接", "设置"} {
 				if !strings.Contains(v, want) {
 					t.Fatalf("zh size %dx%d tab %s missing %q", sz.w, sz.h, k, want)
 				}
@@ -1092,10 +1082,9 @@ func TestDefaultEnglishAndChineseLanguageToggle(t *testing.T) {
 		}
 
 		// Settings view in Chinese
-		sendKey(m, "5")
-		m.systemSubTab = 2
+		execCmd(m, sendKey(m, "7"))
 		sv := m.View()
-		if !strings.Contains(sv, "界面语言") || !strings.Contains(sv, "设置与自动导出") {
+		if !strings.Contains(sv, "界面语言") || !strings.Contains(sv, "核心模式") {
 			t.Fatalf("zh size %dx%d Settings view missing Chinese labels", sz.w, sz.h)
 		}
 
@@ -1136,7 +1125,7 @@ func TestDefaultEnglishAndChineseLanguageToggle(t *testing.T) {
 	if savedLang != "en" {
 		t.Fatalf("expected SaveSettings persisted language='en', got %q", savedLang)
 	}
-	if !strings.Contains(m.View(), "Logs & Settings") {
+	if !strings.Contains(m.View(), "Settings") {
 		t.Fatalf("expected English tab bar restored immediately")
 	}
 }
@@ -1410,12 +1399,10 @@ func TestSettingsBuiltinJunkFilterAndAutoGroupToggle(t *testing.T) {
 	execCmd(m, m.Init())
 	m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 
-	// Navigate to [5] Logs & Settings -> Settings sub-tab
-	execCmd(m, sendKey(m, "5"))
-	sendKey(m, "]")
-	sendKey(m, "]")
-	if m.systemSubTab != 2 {
-		t.Fatalf("expected systemSubTab=2 (Settings), got %d", m.systemSubTab)
+	// Navigate directly to [7] Settings
+	execCmd(m, sendKey(m, "7"))
+	if m.ActiveTab() != TabSettings {
+		t.Fatalf("expected ActiveTab=TabSettings, got %d", m.ActiveTab())
 	}
 
 	findRow := func(key string) int {

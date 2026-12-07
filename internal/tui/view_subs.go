@@ -353,6 +353,9 @@ func (m *AppModel) submitSubFormCmd(fm *components.FormModal) tea.Cmd {
 		IncludeRegex: fm.String("include_regex"),
 		ExcludeRegex: fm.String("exclude_regex"),
 	}
+	if req.SyncMode == "interval" && req.CronExpr == "" {
+		req.CronExpr = "6h"
+	}
 	isEdit := fm.ID == "sub.edit"
 	var editID int64
 	if isEdit {
