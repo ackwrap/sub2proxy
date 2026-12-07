@@ -1,0 +1,492 @@
+package core
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"sub2proxy/internal/model"
+)
+
+const (
+	defaultProbeTestURL = "https://www.gstatic.com/generate_204"
+	defaultTestInterval = 180 // seconds
+	defaultToleranceMS  = 150
+	fallbackToleranceMS = 5000
+	maxChainHops        = 64
+)
+
+var embeddedUnsupportedProtocols = map[string]struct{}{
+	"ssr":          {},
+	"shadowsocksr": {},
+	"naive":        {},
+	"snell":        {},
+	"mieru":        {},
+	"shadowtls":    {},
+}
+
+// GroupBuildSpec pairs a NodeGroup definition with its resolved ordered member UIDs.
+type GroupBuildSpec struct {
+	Group      model.NodeGroup
+	MemberUIDs []string
+}
+
+// ConfigInput contains all domain inputs required to render a sing-box configuration.
+type ConfigInput struct {
+	Nodes          []model.Node
+	Groups         []GroupBuildSpec
+	Bindings       []model.PortBinding
+	Settings       model.Settings
+	ClashAPIAddr   string
+	ClashAPISecret string
+	EmbeddedMode   bool
+}
+
+// ConfigMeta describes the active tags, skipped nodes, and non-fatal warnings produced by GenerateConfig.
+type ConfigMeta struct {
+	ActiveNodeTags map[string]string
+	GroupTags      map[int64]string
+	InboundTags    map[int64]string
+	SkippedNodes   map[string]string
+	Warnings       []string
+}
+
+// OutboundTag returns the deterministic sing-box outbound/endpoint tag for a node UID.
+func OutboundTag(uid string) string {
+	return "node-" + uid
+}
+
+// GroupTag returns the deterministic sing-box outbound tag for a node group ID.
+func GroupTag(groupID int64) string {
+	return "group-" + strconv.FormatInt(groupID, 10)
+}
+
+// InboundTag returns the deterministic sing-box inbound tag for a port binding ID.
+func InboundTag(bindingID int64) string {
+	return "in-" + strconv.FormatInt(bindingID, 10)
+}
+
+type preparedNode struct {
+	uid        string
+	tag        string
+	rawMap     map[string]any
+	chain      *model.NodeChain
+	isEndpoint bool
+}
+
+// GenerateConfig renders a valid sing-box v1.14.7 JSON configuration from ConfigInput.
+func GenerateConfig(input ConfigInput) ([]byte, ConfigMeta, error) {
+	meta := ConfigMeta{
+		ActiveNodeTags: make(map[string]string),
+		GroupTags:      make(map[int64]string),
+		InboundTags:    make(map[int64]string),
+		SkippedNodes:   make(map[string]string),
+	}
+
+	// Pass 1: parse, filter, and clean enabled nodes.
+	prepared := make([]*preparedNode, 0, len(input.Nodes))
+	preparedByUID := make(map[string]*preparedNode, len(input.Nodes))
+
+	for _, node := range input.Nodes {
+		if !node.Enabled {
+			continue
+		}
+		if node.UID == "" {
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("skipping node %q with empty UID", node.DisplayName()))
+			continue
+		}
+		if _, dup := preparedByUID[node.UID]; dup {
+			continue
+		}
+
+		proto := strings.ToLower(strings.TrimSpace(node.Type))
+		if input.EmbeddedMode {
+			if _, unsupported := embeddedUnsupportedProtocols[proto]; unsupported {
+				reason := strings.TrimSpace(node.UnsupportedReason)
+				if reason == "" {
+					reason = "unsupported protocol in embedded mode: " + proto
+				}
+				meta.SkippedNodes[node.UID] = reason
+				continue
+			}
+			if reason := strings.TrimSpace(node.UnsupportedReason); reason != "" {
+				meta.SkippedNodes[node.UID] = reason
+				continue
+			}
+		}
+
+		if strings.TrimSpace(node.RawJSON) == "" {
+			reason := "empty node raw_json"
+			meta.SkippedNodes[node.UID] = reason
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("node %s (%s): %s", node.UID, node.DisplayName(), reason))
+			continue
+		}
+
+		var rawMap map[string]any
+		if err := json.Unmarshal([]byte(node.RawJSON), &rawMap); err != nil {
+			reason := "invalid node raw_json"
+			meta.SkippedNodes[node.UID] = reason
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("node %s (%s): %s", node.UID, node.DisplayName(), reason))
+			continue
+		}
+
+		if jsonType, ok := rawMap["type"].(string); ok && strings.TrimSpace(jsonType) != "" {
+			proto = strings.ToLower(strings.TrimSpace(jsonType))
+		} else if proto != "" {
+			rawMap["type"] = proto
+		}
+		if proto == "" {
+			reason := "missing node protocol type"
+			meta.SkippedNodes[node.UID] = reason
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("node %s (%s): %s", node.UID, node.DisplayName(), reason))
+			continue
+		}
+
+		if input.EmbeddedMode {
+			if _, unsupported := embeddedUnsupportedProtocols[proto]; unsupported {
+				reason := "unsupported protocol in embedded mode: " + proto
+				meta.SkippedNodes[node.UID] = reason
+				continue
+			}
+		}
+
+		isEndpoint := false
+		if proto == "wireguard" {
+			if _, hasPeers := rawMap["peers"]; hasPeers {
+				isEndpoint = true
+			} else if input.EmbeddedMode {
+				reason := "legacy wireguard outbound without peers is unsupported in sing-box 1.14+"
+				meta.SkippedNodes[node.UID] = reason
+				meta.Warnings = append(meta.Warnings, fmt.Sprintf("node %s (%s): %s", node.UID, node.DisplayName(), reason))
+				continue
+			}
+		}
+
+		chain, chainErr := model.DecodeNodeChain(rawMap)
+		if chainErr != nil {
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("node %s (%s): ignoring invalid chain metadata", node.UID, node.DisplayName()))
+		}
+
+		delete(rawMap, "name")
+		delete(rawMap, model.NodeChainMetadataKey)
+		tag := OutboundTag(node.UID)
+		rawMap["tag"] = tag
+
+		entry := &preparedNode{
+			uid:        node.UID,
+			tag:        tag,
+			rawMap:     rawMap,
+			chain:      chain,
+			isEndpoint: isEndpoint,
+		}
+		prepared = append(prepared, entry)
+		preparedByUID[node.UID] = entry
+		meta.ActiveNodeTags[node.UID] = tag
+	}
+
+	// Pass 2: resolve NodeChain detour references with cycle protection.
+	detourTargetUID := make(map[string]string)
+	for _, entry := range prepared {
+		if entry.chain == nil {
+			continue
+		}
+		detour := strings.TrimSpace(entry.chain.Detour)
+		if detour == "" || detour == model.NodeChainDirect {
+			delete(entry.rawMap, "detour")
+			continue
+		}
+
+		var targetUID string
+		if strings.HasPrefix(detour, model.NodeChainNodePrefix) {
+			targetUID = strings.TrimPrefix(detour, model.NodeChainNodePrefix)
+		} else if _, ok := preparedByUID[detour]; ok {
+			targetUID = detour
+		}
+
+		if targetUID == "" || targetUID == entry.uid {
+			delete(entry.rawMap, "detour")
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("node %s: unresolved or self-referencing detour %q", entry.uid, detour))
+			continue
+		}
+		if _, ok := preparedByUID[targetUID]; !ok {
+			delete(entry.rawMap, "detour")
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("node %s: detour target %q is unavailable", entry.uid, targetUID))
+			continue
+		}
+		detourTargetUID[entry.uid] = targetUID
+	}
+
+	for _, entry := range prepared {
+		targetUID, ok := detourTargetUID[entry.uid]
+		if !ok {
+			continue
+		}
+		if hasDetourCycle(entry.uid, detourTargetUID) {
+			delete(entry.rawMap, "detour")
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("node %s: circular detour chain detected; ignoring detour", entry.uid))
+			continue
+		}
+		entry.rawMap["detour"] = meta.ActiveNodeTags[targetUID]
+	}
+
+	// Assemble outbounds and endpoints.
+	outbounds := make([]map[string]any, 0, len(prepared)+len(input.Groups)+1)
+	outbounds = append(outbounds, map[string]any{
+		"type": "direct",
+		"tag":  "direct",
+	})
+	var endpoints []map[string]any
+
+	for _, entry := range prepared {
+		if entry.isEndpoint {
+			endpoints = append(endpoints, entry.rawMap)
+		} else {
+			outbounds = append(outbounds, entry.rawMap)
+		}
+	}
+
+	// Assemble enabled groups that have at least one active member.
+	for _, spec := range input.Groups {
+		g := spec.Group
+		if !g.Enabled {
+			continue
+		}
+		memberTags := make([]string, 0, len(spec.MemberUIDs))
+		seenMembers := make(map[string]struct{}, len(spec.MemberUIDs))
+		for _, uid := range spec.MemberUIDs {
+			tag, ok := meta.ActiveNodeTags[uid]
+			if !ok {
+				continue
+			}
+			if _, dup := seenMembers[tag]; dup {
+				continue
+			}
+			seenMembers[tag] = struct{}{}
+			memberTags = append(memberTags, tag)
+		}
+		if len(memberTags) == 0 {
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("group %q (id=%d) has no active members; skipped", g.Name, g.ID))
+			continue
+		}
+
+		gTag := GroupTag(g.ID)
+		meta.GroupTags[g.ID] = gTag
+
+		testURL := strings.TrimSpace(g.TestURL)
+		if testURL == "" {
+			testURL = strings.TrimSpace(input.Settings.ProbeTestURL)
+		}
+		if testURL == "" {
+			testURL = defaultProbeTestURL
+		}
+
+		intervalSec := g.TestIntervalSec
+		if intervalSec <= 0 {
+			intervalSec = defaultTestInterval
+		}
+		intervalStr := strconv.Itoa(intervalSec) + "s"
+
+		switch strings.ToLower(strings.TrimSpace(g.Type)) {
+		case "selector":
+			groupObj := map[string]any{
+				"type":      "selector",
+				"tag":       gTag,
+				"outbounds": memberTags,
+			}
+			if g.SelectedNodeUID != "" {
+				if selTag, ok := meta.ActiveNodeTags[g.SelectedNodeUID]; ok && slices.Contains(memberTags, selTag) {
+					groupObj["default"] = selTag
+				}
+			}
+			outbounds = append(outbounds, groupObj)
+
+		case "fallback":
+			// Stock sing-box v1.14.7 provides selector and urltest; fallback is represented
+			// using urltest with a high tolerance (5000ms) so the first healthy member is preferred.
+			outbounds = append(outbounds, map[string]any{
+				"type":      "urltest",
+				"tag":       gTag,
+				"outbounds": memberTags,
+				"url":       testURL,
+				"interval":  intervalStr,
+				"tolerance": fallbackToleranceMS,
+			})
+
+		default: // urltest
+			tol := g.ToleranceMS
+			if tol <= 0 {
+				tol = defaultToleranceMS
+			}
+			if tol > 65535 {
+				tol = 65535
+			}
+			outbounds = append(outbounds, map[string]any{
+				"type":      "urltest",
+				"tag":       gTag,
+				"outbounds": memberTags,
+				"url":       testURL,
+				"interval":  intervalStr,
+				"tolerance": tol,
+			})
+		}
+	}
+
+	// Assemble inbounds and corresponding routing rules.
+	inbounds := make([]map[string]any, 0, len(input.Bindings))
+	bindingRules := make([]map[string]any, 0, len(input.Bindings))
+	seenListenPort := make(map[string]struct{}, len(input.Bindings))
+
+	for _, b := range input.Bindings {
+		if !b.Enabled {
+			continue
+		}
+		if b.Port < 1 || b.Port > 65535 {
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("binding id=%d has invalid port %d; skipped", b.ID, b.Port))
+			continue
+		}
+
+		proto := strings.ToLower(strings.TrimSpace(b.Protocol))
+		if proto != "mixed" && proto != "socks" && proto != "http" {
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("binding id=%d has unsupported protocol %q; skipped", b.ID, b.Protocol))
+			continue
+		}
+
+		var targetTag string
+		switch strings.ToLower(strings.TrimSpace(b.TargetType)) {
+		case "node":
+			tag, ok := meta.ActiveNodeTags[b.TargetRef]
+			if !ok {
+				meta.Warnings = append(meta.Warnings, fmt.Sprintf("binding id=%d port=%d target node %q is unavailable; skipped", b.ID, b.Port, b.TargetRef))
+				continue
+			}
+			targetTag = tag
+		case "group":
+			groupID, err := strconv.ParseInt(strings.TrimSpace(b.TargetRef), 10, 64)
+			if err != nil {
+				meta.Warnings = append(meta.Warnings, fmt.Sprintf("binding id=%d port=%d has invalid group ref %q; skipped", b.ID, b.Port, b.TargetRef))
+				continue
+			}
+			tag, ok := meta.GroupTags[groupID]
+			if !ok {
+				meta.Warnings = append(meta.Warnings, fmt.Sprintf("binding id=%d port=%d target group %d is unavailable; skipped", b.ID, b.Port, groupID))
+				continue
+			}
+			targetTag = tag
+		default:
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("binding id=%d port=%d has unknown target_type %q; skipped", b.ID, b.Port, b.TargetType))
+			continue
+		}
+
+		listen := strings.TrimSpace(b.Listen)
+		if listen == "" {
+			listen = strings.TrimSpace(input.Settings.DefaultListen)
+		}
+		if listen == "" {
+			listen = "127.0.0.1"
+		}
+
+		listenKey := fmt.Sprintf("%s:%d", listen, b.Port)
+		if _, dup := seenListenPort[listenKey]; dup {
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("binding id=%d duplicates listener %s; skipped", b.ID, listenKey))
+			continue
+		}
+		seenListenPort[listenKey] = struct{}{}
+
+		inTag := InboundTag(b.ID)
+		meta.InboundTags[b.ID] = inTag
+
+		inObj := map[string]any{
+			"type":        proto,
+			"tag":         inTag,
+			"listen":      listen,
+			"listen_port": b.Port,
+		}
+		if b.Username != "" || b.Password != "" {
+			inObj["users"] = []map[string]string{
+				{
+					"username": b.Username,
+					"password": b.Password,
+				},
+			}
+		}
+		inbounds = append(inbounds, inObj)
+		bindingRules = append(bindingRules, map[string]any{
+			"inbound":  []string{inTag},
+			"outbound": targetTag,
+		})
+	}
+
+	rules := make([]map[string]any, 0, len(bindingRules)+1)
+	if input.Settings.BypassLAN {
+		rules = append(rules, map[string]any{
+			"ip_is_private": true,
+			"outbound":      "direct",
+		})
+	}
+	rules = append(rules, bindingRules...)
+
+	routeObj := map[string]any{
+		"final": "direct",
+	}
+	if len(rules) > 0 {
+		routeObj["rules"] = rules
+	}
+
+	cfg := map[string]any{
+		"log": map[string]any{
+			"level":     normalizeLogLevel(input.Settings.LogLevel),
+			"timestamp": false,
+		},
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
+		"route":     routeObj,
+	}
+	if len(endpoints) > 0 {
+		cfg["endpoints"] = endpoints
+	}
+	if addr := strings.TrimSpace(input.ClashAPIAddr); addr != "" {
+		clashAPI := map[string]any{
+			"external_controller": addr,
+		}
+		if secret := strings.TrimSpace(input.ClashAPISecret); secret != "" {
+			clashAPI["secret"] = secret
+		}
+		cfg["experimental"] = map[string]any{
+			"clash_api": clashAPI,
+		}
+	}
+
+	encoded, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return nil, meta, fmt.Errorf("marshal sing-box config: %w", err)
+	}
+	return encoded, meta, nil
+}
+
+func normalizeLogLevel(level string) string {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "trace", "debug", "info", "warn", "warning", "error", "fatal", "panic":
+		return strings.ToLower(strings.TrimSpace(level))
+	default:
+		return "info"
+	}
+}
+
+func hasDetourCycle(startUID string, next map[string]string) bool {
+	visited := make(map[string]struct{}, 8)
+	curr := startUID
+	for hops := 0; hops <= maxChainHops; hops++ {
+		if _, seen := visited[curr]; seen {
+			return true
+		}
+		visited[curr] = struct{}{}
+		nxt, ok := next[curr]
+		if !ok {
+			return false
+		}
+		curr = nxt
+	}
+	return true
+}

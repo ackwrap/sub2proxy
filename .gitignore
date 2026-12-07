@@ -1,0 +1,11 @@
+PLAN.md
+dist/
+*.exe
+*.db
+*.db-wal
+*.db-shm
+daemon.lock
+daemon.runtime.json
+runtime/
+exports/
+backups/
