@@ -1,0 +1,306 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without the v prefix (for example, 0.1.0)"
+        required: true
+        type: string
+      publish:
+        description: "Create tag on main and publish GitHub Release (false = build artifacts only)"
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark GitHub Release as prerelease (auto-enabled when version contains -)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref_name || inputs.version }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  GO_BUILD_TAGS: with_quic,with_utls,with_wireguard,with_gvisor,with_clash_api
+
+jobs:
+  validate:
+    name: Validate release metadata
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      singbox_version: ${{ steps.meta.outputs.singbox_version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve version and release policy
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            tag="$REF_NAME"
+            version="${tag#v}"
+            should_publish="true"
+            prerelease="false"
+          else
+            version="${INPUT_VERSION#v}"
+            tag="v${version}"
+            should_publish="$INPUT_PUBLISH"
+            prerelease="$INPUT_PRERELEASE"
+          fi
+
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "Invalid SemVer release version: $version" >&2
+            exit 1
+          fi
+          git check-ref-format "refs/tags/${tag}"
+
+          if [[ "$version" == *-* ]]; then
+            prerelease="true"
+          fi
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$should_publish" == "true" ]]; then
+            if [[ "$GITHUB_REF_FULL" != "refs/heads/main" ]]; then
+              echo "Publishing via workflow_dispatch is only allowed from main (got ${GITHUB_REF_FULL})" >&2
+              exit 1
+            fi
+          fi
+
+          singbox_version="$(awk '/github\.com\/sagernet\/sing-box / {print $2; exit}' go.mod | sed 's/^v//')"
+          if [[ -z "$singbox_version" ]]; then
+            singbox_version="unknown"
+          fi
+
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "should_publish=${should_publish}"
+            echo "prerelease=${prerelease}"
+            echo "singbox_version=${singbox_version}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release: tag=${tag}, publish=${should_publish}, prerelease=${prerelease}, sing-box=${singbox_version}"
+
+  test:
+    name: Verify tests before release
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Run go vet & tests
+        run: |
+          set -euo pipefail
+          go vet -tags "${GO_BUILD_TAGS}" ./...
+          go test -count=1 -tags "${GO_BUILD_TAGS}" ./...
+
+  build:
+    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs:
+      - validate
+      - test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux,   goarch: amd64, ext: "",     archive: tar.gz }
+          - { goos: linux,   goarch: arm64, ext: "",     archive: tar.gz }
+          - { goos: windows, goarch: amd64, ext: ".exe", archive: zip }
+          - { goos: windows, goarch: arm64, ext: ".exe", archive: zip }
+          - { goos: darwin,  goarch: amd64, ext: "",     archive: tar.gz }
+          - { goos: darwin,  goarch: arm64, ext: "",     archive: tar.gz }
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Cross-compile & package ${{ matrix.goos }}/${{ matrix.goarch }}
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          SINGBOX_VERSION: ${{ needs.validate.outputs.singbox_version }}
+          GOOS_TARGET: ${{ matrix.goos }}
+          GOARCH_TARGET: ${{ matrix.goarch }}
+          BIN_EXT: ${{ matrix.ext }}
+          ARCHIVE_FMT: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+
+          commit="$(git rev-parse --short HEAD)"
+          build_date="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          ldflags="-s -w -X main.version=${TAG} -X main.commit=${commit} -X main.buildDate=${build_date} -X github.com/sagernet/sing-box/constant.Version=${SINGBOX_VERSION}"
+
+          pkg_name="sub2proxy-${TAG}-${GOOS_TARGET}-${GOARCH_TARGET}"
+          stage_dir="dist/stage/${pkg_name}"
+          mkdir -p "$stage_dir"
+
+          bin_path="${stage_dir}/sub2proxy${BIN_EXT}"
+          echo "Building ${GOOS_TARGET}/${GOARCH_TARGET} -> ${bin_path}"
+          CGO_ENABLED=0 GOOS="${GOOS_TARGET}" GOARCH="${GOARCH_TARGET}" \
+            go build -trimpath -tags "${GO_BUILD_TAGS}" -ldflags "${ldflags}" -o "${bin_path}" ./cmd/sub2proxy
+
+          if [[ "${GOOS_TARGET}" == "linux" && "${GOARCH_TARGET}" == "amd64" ]]; then
+            echo "Smoke-testing linux/amd64 binary:"
+            "${bin_path}" version
+          fi
+
+          for doc in README.md README.zh-CN.md LICENSE; do
+            if [[ -f "$doc" ]]; then
+              cp "$doc" "${stage_dir}/"
+            fi
+          done
+
+          if [[ "${ARCHIVE_FMT}" == "zip" ]]; then
+            (cd "dist/stage" && zip -r -9 "../${pkg_name}.zip" "${pkg_name}")
+          else
+            tar -C "dist/stage" -czf "dist/${pkg_name}.tar.gz" "${pkg_name}"
+          fi
+
+          ls -lh "dist/${pkg_name}.${ARCHIVE_FMT}"
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sub2proxy-${{ needs.validate.outputs.tag }}-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/sub2proxy-${{ needs.validate.outputs.tag }}-${{ matrix.goos }}-${{ matrix.goarch }}.${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Checksums & GitHub Release
+    needs:
+      - validate
+      - build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download built archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: sub2proxy-${{ needs.validate.outputs.tag }}-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS.txt
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd dist
+          expected=(
+            "sub2proxy-${TAG}-linux-amd64.tar.gz"
+            "sub2proxy-${TAG}-linux-arm64.tar.gz"
+            "sub2proxy-${TAG}-windows-amd64.zip"
+            "sub2proxy-${TAG}-windows-arm64.zip"
+            "sub2proxy-${TAG}-darwin-amd64.tar.gz"
+            "sub2proxy-${TAG}-darwin-arm64.tar.gz"
+          )
+          for f in "${expected[@]}"; do
+            [[ -s "$f" ]] || { echo "Missing release archive: $f" >&2; exit 1; }
+          done
+          sha256sum "${expected[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload checksums artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: sub2proxy-${{ needs.validate.outputs.tag }}-checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: needs.validate.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          resolve_remote_commit() {
+            local commit
+            commit="$(git ls-remote --tags origin "refs/tags/${TAG}^{}" | cut -f1)"
+            if [[ -z "$commit" ]]; then
+              commit="$(git ls-remote --tags origin "refs/tags/${TAG}" | cut -f1)"
+            fi
+            printf '%s' "$commit"
+          }
+
+          remote_commit="$(resolve_remote_commit)"
+          if [[ -n "$remote_commit" && "$remote_commit" != "$GITHUB_SHA" ]]; then
+            echo "Tag ${TAG} already points to ${remote_commit}, not ${GITHUB_SHA}" >&2
+            exit 1
+          fi
+          if [[ -z "$remote_commit" ]]; then
+            git tag "${TAG}" "${GITHUB_SHA}"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+          release_flags=(--verify-tag --title "${TAG}" --generate-notes)
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            release_flags+=(--prerelease)
+          fi
+
+          assets=(
+            "dist/sub2proxy-${TAG}-linux-amd64.tar.gz"
+            "dist/sub2proxy-${TAG}-linux-arm64.tar.gz"
+            "dist/sub2proxy-${TAG}-windows-amd64.zip"
+            "dist/sub2proxy-${TAG}-windows-arm64.zip"
+            "dist/sub2proxy-${TAG}-darwin-amd64.tar.gz"
+            "dist/sub2proxy-${TAG}-darwin-arm64.tar.gz"
+            "dist/SHA256SUMS.txt"
+          )
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; uploading assets with --clobber"
+            gh release upload "${TAG}" "${assets[@]}" --clobber
+          else
+            gh release create "${TAG}" "${assets[@]}" "${release_flags[@]}"
+          fi

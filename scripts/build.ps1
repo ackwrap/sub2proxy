@@ -44,7 +44,17 @@ try {
 } catch {}
 
 $BuildDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+$SingboxVersion = ""
+try {
+    $sbLine = Select-String -Path (Join-Path $RepoRoot "go.mod") -Pattern '^\s*github\.com/sagernet/sing-box\s+v?([^\s]+)' | Select-Object -First 1
+    if ($sbLine) {
+        $SingboxVersion = $sbLine.Matches[0].Groups[1].Value.Trim()
+    }
+} catch {}
 $LdFlags = "-s -w -X main.version=$Version -X main.commit=$Commit -X main.buildDate=$BuildDate"
+if (-not [string]::IsNullOrWhiteSpace($SingboxVersion)) {
+    $LdFlags = "$LdFlags -X github.com/sagernet/sing-box/constant.Version=$SingboxVersion"
+}
 
 $OutPath = if ([System.IO.Path]::IsPathRooted($OutputDir)) { $OutputDir } else { Join-Path $RepoRoot $OutputDir }
 New-Item -ItemType Directory -Force -Path $OutPath | Out-Null

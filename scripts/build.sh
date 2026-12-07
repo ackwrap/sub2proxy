@@ -47,7 +47,11 @@ if git -C "${REPO_ROOT}" rev-parse --short HEAD >/dev/null 2>&1; then
 fi
 
 BUILD_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+SINGBOX_VERSION="$(awk '/github\.com\/sagernet\/sing-box / {print $2; exit}' "${REPO_ROOT}/go.mod" | sed 's/^v//')"
 LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.buildDate=${BUILD_DATE}"
+if [[ -n "${SINGBOX_VERSION}" ]]; then
+  LDFLAGS="${LDFLAGS} -X github.com/sagernet/sing-box/constant.Version=${SINGBOX_VERSION}"
+fi
 
 mkdir -p "${OUTPUT_DIR}"
 
