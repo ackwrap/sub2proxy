@@ -44,22 +44,48 @@ func TestSecurityFeedAuthRequiredWhenTokenSet(t *testing.T) {
 		t.Fatalf("/health must never leak proxy credentials")
 	}
 
-	// Credential-bearing endpoints reject unauthenticated requests.
-	for _, path := range []string{"/proxies.csv", "/proxies.json", "/proxies.txt"} {
+	// Direct loopback requests (127.0.0.1 / ::1) are exempt from auth for local scripts.
+	for _, remoteAddr := range []string{"127.0.0.1:54321", "[::1]:54322"} {
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:38470"+path, nil)
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:38470/proxies.json", nil)
+		req.RemoteAddr = remoteAddr
 		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusUnauthorized {
-			t.Fatalf("expected %s without token -> 401, got %d", path, rec.Code)
-		}
-		if strings.Contains(rec.Body.String(), "secret") {
-			t.Fatalf("unauthorized %s leaked credentials", path)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected direct loopback %s -> 200 without auth, got %d: %s", remoteAddr, rec.Code, rec.Body.String())
 		}
 	}
 
-	// Valid Bearer token succeeds.
+	// Non-loopback remote, forwarded requests, and cross-origin browser requests require auth.
+	for _, tc := range []struct {
+		name   string
+		remote string
+		header map[string]string
+	}{
+		{name: "remote LAN IP", remote: "192.168.1.50:55555"},
+		{name: "X-Forwarded-For", remote: "127.0.0.1:55555", header: map[string]string{"X-Forwarded-For": "203.0.113.10"}},
+		{name: "cross-origin browser", remote: "127.0.0.1:55555", header: map[string]string{"Origin": "https://evil.example.com"}},
+	} {
+		for _, path := range []string{"/proxies.csv", "/proxies.json", "/proxies.txt"} {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:38470"+path, nil)
+			req.RemoteAddr = tc.remote
+			for k, v := range tc.header {
+				req.Header.Set(k, v)
+			}
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("expected %s %s without token -> 401, got %d", tc.name, path, rec.Code)
+			}
+			if strings.Contains(rec.Body.String(), "secret") {
+				t.Fatalf("unauthorized %s %s leaked credentials", tc.name, path)
+			}
+		}
+	}
+
+	// Non-loopback/forwarded request with valid Bearer token succeeds.
 	recAuth := httptest.NewRecorder()
 	reqAuth := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:38470/proxies.json", nil)
+	reqAuth.RemoteAddr = "192.168.1.50:55555"
 	reqAuth.Header.Set("Authorization", "Bearer feed-secret-token-123")
 	h.ServeHTTP(recAuth, reqAuth)
 	if recAuth.Code != http.StatusOK {

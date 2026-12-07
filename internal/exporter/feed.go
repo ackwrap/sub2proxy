@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -55,7 +56,7 @@ func (s *FeedServer) authorizeFeedRequest(w http.ResponseWriter, r *http.Request
 	s.mu.Lock()
 	expected := s.authToken
 	s.mu.Unlock()
-	if expected == "" {
+	if expected == "" || isDirectLoopbackRequest(r) {
 		return true
 	}
 	provided := ""
@@ -70,6 +71,28 @@ func (s *FeedServer) authorizeFeedRequest(w http.ResponseWriter, r *http.Request
 	w.Header().Set("WWW-Authenticate", `Bearer realm="sub2proxy-feed"`)
 	writeFeedError(w, http.StatusUnauthorized, "unauthorized", "feed requires Authorization: Bearer <token>")
 	return false
+}
+
+func isDirectLoopbackRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" ||
+		strings.TrimSpace(r.Header.Get("Forwarded")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Real-IP")) != "" {
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !isLoopbackHost(u.Hostname()) {
+			return false
+		}
+	}
+	remoteHost, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		remoteHost = strings.Trim(strings.TrimSpace(r.RemoteAddr), "[]")
+	}
+	return isLoopbackHost(remoteHost)
 }
 
 // Handler returns the read-only HTTP handler serving all feed endpoints.

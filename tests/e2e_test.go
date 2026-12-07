@@ -624,18 +624,8 @@ func TestFullPipelineE2E(t *testing.T) {
 		Transport: &http.Transport{Proxy: nil},
 	}
 
-	feedUnauthResp, err := feedHTTP.Get("http://" + st.FeedAPIListen + "/proxies.csv?alive=1")
-	if err != nil {
-		t.Fatalf("GET unauth feed /proxies.csv: %v", err)
-	}
-	_ = feedUnauthResp.Body.Close()
-	if feedUnauthResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected unauthenticated feed /proxies.csv -> 401, got %d", feedUnauthResp.StatusCode)
-	}
-
-	csvReq, _ := http.NewRequest(http.MethodGet, "http://"+st.FeedAPIListen+"/proxies.csv?alive=1", nil)
-	csvReq.Header.Set("Authorization", "Bearer "+info.Token)
-	feedCSVResp, err := feedHTTP.Do(csvReq)
+	// Direct loopback requests from localhost/127.0.0.1 succeed without auth.
+	feedCSVResp, err := feedHTTP.Get("http://" + st.FeedAPIListen + "/proxies.csv?alive=1")
 	if err != nil {
 		t.Fatalf("GET feed /proxies.csv: %v", err)
 	}
@@ -649,7 +639,20 @@ func TestFullPipelineE2E(t *testing.T) {
 		t.Fatalf("expected 5 lines from feed /proxies.csv, got err=%v lines=%d", err, len(feedCSVRows))
 	}
 
+	// Cross-origin / forwarded requests without token are rejected (401), and succeed with Bearer token.
+	fwdUnauthReq, _ := http.NewRequest(http.MethodGet, "http://"+st.FeedAPIListen+"/proxies.json", nil)
+	fwdUnauthReq.Header.Set("X-Forwarded-For", "203.0.113.10")
+	fwdUnauthResp, err := feedHTTP.Do(fwdUnauthReq)
+	if err != nil {
+		t.Fatalf("GET forwarded unauth feed /proxies.json: %v", err)
+	}
+	_ = fwdUnauthResp.Body.Close()
+	if fwdUnauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected forwarded feed /proxies.json without token -> 401, got %d", fwdUnauthResp.StatusCode)
+	}
+
 	jsonReq, _ := http.NewRequest(http.MethodGet, "http://"+st.FeedAPIListen+"/proxies.json", nil)
+	jsonReq.Header.Set("X-Forwarded-For", "203.0.113.10")
 	jsonReq.Header.Set("Authorization", "Bearer "+info.Token)
 	feedJSONResp, err := feedHTTP.Do(jsonReq)
 	if err != nil {
