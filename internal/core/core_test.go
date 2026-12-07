@@ -950,3 +950,104 @@ func assertPortClosed(t *testing.T, addr string) {
 	}
 	t.Fatalf("expected port %s to be closed, but connection still succeeded", addr)
 }
+
+func TestEmbeddedCertificateSHA256AndBadNodeIsolation(t *testing.T) {
+	hy2Port := mustFreePort(t)
+	vlessPort := mustFreePort(t)
+	badPort := mustFreePort(t)
+
+	cfgBytes, meta, err := GenerateConfig(ConfigInput{
+		Nodes: []model.Node{
+			{
+				UID:     "hy2-cert-pin",
+				Name:    "US-HY2-Pin",
+				Type:    "hysteria2",
+				Enabled: true,
+				RawJSON: `{
+					"type": "hysteria2",
+					"server": "hy2.example.com",
+					"server_port": 443,
+					"password": "secret",
+					"tls": {
+						"enabled": true,
+						"server_name": "hy2.example.com",
+						"insecure": true,
+						"certificate_sha256": ["95b89cf256ca58006f8d2f090bc8a6ca89b385f424852e82b59f2af384b142d7"]
+					}
+				}`,
+			},
+			{
+				UID:     "vless-ok",
+				Name:    "US-VLESS-OK",
+				Type:    "vless",
+				Enabled: true,
+				RawJSON: `{
+					"type": "vless",
+					"server": "vless.example.com",
+					"server_port": 443,
+					"uuid": "11111111-1111-1111-1111-111111111111",
+					"tls": {
+						"enabled": true,
+						"server_name": "vless.example.com"
+					}
+				}`,
+			},
+			{
+				UID:     "bad-unknown-field",
+				Name:    "Broken-Fork-Node",
+				Type:    "vless",
+				Enabled: true,
+				RawJSON: `{
+					"type": "vless",
+					"server": "broken.example.com",
+					"server_port": 443,
+					"uuid": "22222222-2222-2222-2222-222222222222",
+					"fork_only_unknown_field": true
+				}`,
+			},
+		},
+		Bindings: []model.PortBinding{
+			{ID: 1, Port: hy2Port, Protocol: "mixed", Listen: "127.0.0.1", TargetType: "node", TargetRef: "hy2-cert-pin", Enabled: true},
+			{ID: 2, Port: vlessPort, Protocol: "mixed", Listen: "127.0.0.1", TargetType: "node", TargetRef: "vless-ok", Enabled: true},
+			{ID: 3, Port: badPort, Protocol: "mixed", Listen: "127.0.0.1", TargetType: "node", TargetRef: "bad-unknown-field", Enabled: true},
+		},
+		Settings:     model.DefaultSettings(),
+		EmbeddedMode: true,
+	})
+	if err != nil {
+		t.Fatalf("GenerateConfig failed: %v", err)
+	}
+
+	if _, ok := meta.ActiveNodeTags["hy2-cert-pin"]; !ok {
+		t.Fatalf("expected hy2-cert-pin to remain active after stripping tls.certificate_sha256; skipped=%+v", meta.SkippedNodes)
+	}
+	if _, ok := meta.ActiveNodeTags["vless-ok"]; !ok {
+		t.Fatalf("expected vless-ok to remain active; skipped=%+v", meta.SkippedNodes)
+	}
+	if _, ok := meta.ActiveNodeTags["bad-unknown-field"]; ok {
+		t.Fatalf("expected bad-unknown-field to be isolated and excluded from ActiveNodeTags")
+	}
+	if _, skipped := meta.SkippedNodes["bad-unknown-field"]; !skipped {
+		t.Fatalf("expected bad-unknown-field to be recorded in SkippedNodes")
+	}
+	if strings.Contains(string(cfgBytes), "certificate_sha256") {
+		t.Fatalf("expected tls.certificate_sha256 to be stripped from embedded config")
+	}
+	if strings.Contains(string(cfgBytes), "certificate_public_key_sha256") {
+		t.Fatalf("must never rewrite leaf-cert certificate_sha256 into incompatible certificate_public_key_sha256")
+	}
+	if _, ok := meta.InboundTags[1]; !ok {
+		t.Fatalf("expected hy2 binding to remain active")
+	}
+	if _, ok := meta.InboundTags[2]; !ok {
+		t.Fatalf("expected vless binding to remain active")
+	}
+	if _, ok := meta.InboundTags[3]; ok {
+		t.Fatalf("expected binding pointing to skipped bad node to be omitted")
+	}
+
+	eng := NewEmbeddedEngine(nil)
+	if err := eng.Validate(cfgBytes); err != nil {
+		t.Fatalf("embedded sing-box rejected config after compatibility normalization and bad-node isolation: %v\n%s", err, string(cfgBytes))
+	}
+}

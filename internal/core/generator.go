@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -82,6 +83,10 @@ func GenerateConfig(input ConfigInput) ([]byte, ConfigMeta, error) {
 	// Pass 1: parse, filter, and clean enabled nodes.
 	prepared := make([]*preparedNode, 0, len(input.Nodes))
 	preparedByUID := make(map[string]*preparedNode, len(input.Nodes))
+	var embeddedDecodeCtx context.Context
+	if input.EmbeddedMode {
+		embeddedDecodeCtx = newEmbeddedDecodeContext(context.Background())
+	}
 
 	for _, node := range input.Nodes {
 		if !node.Enabled {
@@ -183,6 +188,18 @@ func GenerateConfig(input ConfigInput) ([]byte, ConfigMeta, error) {
 		delete(rawMap, model.NodeChainMetadataKey)
 		tag := OutboundTag(node.UID)
 		rawMap["tag"] = tag
+
+		if input.EmbeddedMode {
+			if warn := normalizeEmbeddedTLSForCore(rawMap, node.UID, node.DisplayName()); warn != "" {
+				meta.Warnings = append(meta.Warnings, warn)
+			}
+			if err := validateEmbeddedNodeOption(embeddedDecodeCtx, rawMap, isEndpoint); err != nil {
+				reason := RedactMessage(err.Error())
+				meta.SkippedNodes[node.UID] = reason
+				meta.Warnings = append(meta.Warnings, fmt.Sprintf("node %s (%s): skipped incompatible embedded sing-box options: %s", node.UID, node.DisplayName(), reason))
+				continue
+			}
+		}
 
 		entry := &preparedNode{
 			uid:        node.UID,
@@ -482,6 +499,24 @@ func normalizeLogLevel(level string) string {
 	default:
 		return "info"
 	}
+}
+
+// normalizeEmbeddedTLSForCore strips tls.certificate_sha256 (leaf-certificate DER SHA-256 pin
+// used by patched sing-box forks) when running stock embedded sing-box, because stock sing-box
+// only supports SPKI certificate_public_key_sha256 which has incompatible hash semantics.
+func normalizeEmbeddedTLSForCore(rawMap map[string]any, uid, displayName string) string {
+	tlsMap, ok := rawMap["tls"].(map[string]any)
+	if !ok || tlsMap == nil {
+		return ""
+	}
+	if _, hasPin := tlsMap["certificate_sha256"]; !hasPin {
+		return ""
+	}
+	delete(tlsMap, "certificate_sha256")
+	if insecure, ok := tlsMap["insecure"].(bool); ok && insecure {
+		return fmt.Sprintf("node %s (%s): embedded sing-box does not support tls.certificate_sha256; stripped pin because tls.insecure=true is already set", uid, displayName)
+	}
+	return fmt.Sprintf("node %s (%s): embedded sing-box does not support tls.certificate_sha256; stripped leaf-certificate pin and using standard TLS verification", uid, displayName)
 }
 
 func validateEmbeddedSSR(rawMap map[string]any) error {

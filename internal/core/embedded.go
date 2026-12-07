@@ -196,8 +196,8 @@ func (e *EmbeddedEngine) stopLocked() error {
 	return err
 }
 
-func decodeEmbeddedOptions(ctx context.Context, data []byte) (context.Context, option.Options, error) {
-	boxCtx := box.Context(
+func newEmbeddedDecodeContext(ctx context.Context) context.Context {
+	return box.Context(
 		ctx,
 		include.InboundRegistry(),
 		BuildOutboundRegistry(),
@@ -206,11 +206,28 @@ func decodeEmbeddedOptions(ctx context.Context, data []byte) (context.Context, o
 		include.ServiceRegistry(),
 		include.CertificateProviderRegistry(),
 	)
+}
+
+func decodeEmbeddedOptions(ctx context.Context, data []byte) (context.Context, option.Options, error) {
+	boxCtx := newEmbeddedDecodeContext(ctx)
 	opts, err := singjson.UnmarshalExtendedContext[option.Options](boxCtx, data)
 	if err != nil {
 		return nil, option.Options{}, err
 	}
 	return boxCtx, opts, nil
+}
+
+func validateEmbeddedNodeOption(decodeCtx context.Context, rawMap map[string]any, isEndpoint bool) error {
+	raw, err := singjson.Marshal(rawMap)
+	if err != nil {
+		return err
+	}
+	if isEndpoint {
+		_, err = singjson.UnmarshalExtendedContext[option.Endpoint](decodeCtx, raw)
+		return err
+	}
+	_, err = singjson.UnmarshalExtendedContext[option.Outbound](decodeCtx, raw)
+	return err
 }
 
 func prepareEmbeddedLogOptions(opts *option.Options) {

@@ -129,7 +129,8 @@ func classifyError(err error) (int, string, string) {
 	if strings.Contains(lower, "is required") ||
 		strings.Contains(lower, "must be a valid") ||
 		strings.Contains(lower, "invalid ") ||
-		strings.Contains(lower, "unsupported ") {
+		strings.Contains(lower, "unsupported ") ||
+		strings.Contains(lower, "no eligible") {
 		return http.StatusBadRequest, "bad_request", err.Error()
 	}
 	return http.StatusInternalServerError, "internal_error", err.Error()

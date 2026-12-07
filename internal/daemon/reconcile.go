@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -15,7 +16,12 @@ import (
 	"sub2proxy/internal/model"
 )
 
-const reconcileDebounceDelay = 250 * time.Millisecond
+const (
+	reconcileDebounceDelay = 250 * time.Millisecond
+	maxIsolatedBadNodes    = 16
+)
+
+var badNodeTagPattern = regexp.MustCompile(`\[(node-[A-Za-z0-9_-]+)\]`)
 
 type coreCandidate struct {
 	config   []byte
@@ -83,14 +89,32 @@ func (d *Daemon) reconcile(ctx context.Context) ([]model.PortBinding, error) {
 		return nil, err
 	}
 
-	// Step 2: Gather state and build core.ConfigInput.
+	// Step 2: Gather state and build core.ConfigInput, isolating any single node that
+	// fails runtime core validation (e.g. malformed UUID/Reality key) so healthy nodes stay up.
 	settings, err := d.store.GetSettings()
 	if err != nil {
 		return nil, fmt.Errorf("daemon: load settings for reconcile: %w", err)
 	}
-	candidate, err := d.buildCoreCandidate(settings)
-	if err == nil {
+	var candidate coreCandidate
+	excludedUIDs := make(map[string]struct{})
+	for attempt := 0; attempt <= maxIsolatedBadNodes; attempt++ {
+		candidate, err = d.buildCoreCandidateWithExclusions(settings, excludedUIDs)
+		if err != nil {
+			break
+		}
 		err = d.applyCoreCandidate(ctx, candidate, nil, nil)
+		if err == nil {
+			break
+		}
+		badUID := extractOffendingNodeUID(err.Error())
+		if badUID == "" {
+			break
+		}
+		if _, already := excludedUIDs[badUID]; already {
+			break
+		}
+		excludedUIDs[badUID] = struct{}{}
+		d.logf("app", "warn", "reconcile", "isolating invalid node %s after core validation error: %s", badUID, core.RedactMessage(err.Error()))
 	}
 	if err != nil {
 		d.logf("app", "error", "reconcile", "apply core configuration failed: %s", core.RedactMessage(err.Error()))
@@ -108,9 +132,23 @@ func (d *Daemon) reconcile(ctx context.Context) ([]model.PortBinding, error) {
 }
 
 func (d *Daemon) buildCoreCandidate(settings model.Settings) (coreCandidate, error) {
+	return d.buildCoreCandidateWithExclusions(settings, nil)
+}
+
+func (d *Daemon) buildCoreCandidateWithExclusions(settings model.Settings, excludedUIDs map[string]struct{}) (coreCandidate, error) {
 	nodes, err := d.store.ListNodes(model.NodeFilter{})
 	if err != nil {
 		return coreCandidate{}, fmt.Errorf("daemon: list nodes for reconcile: %w", err)
+	}
+	if len(excludedUIDs) > 0 {
+		filtered := make([]model.Node, 0, len(nodes))
+		for _, n := range nodes {
+			if _, skip := excludedUIDs[n.UID]; skip {
+				continue
+			}
+			filtered = append(filtered, n)
+		}
+		nodes = filtered
 	}
 	groups, err := d.store.ListNodeGroups()
 	if err != nil {
@@ -211,6 +249,15 @@ func (d *Daemon) applyCoreCandidate(ctx context.Context, candidate coreCandidate
 		d.wakeTrafficMonitor()
 	}
 	return nil
+}
+
+func extractOffendingNodeUID(errMsg string) string {
+	match := badNodeTagPattern.FindStringSubmatch(errMsg)
+	if len(match) < 2 {
+		return ""
+	}
+	tag := match[1]
+	return strings.TrimPrefix(tag, "node-")
 }
 
 func hasBindingOnAddress(bindings []model.PortBinding, addr string) bool {
