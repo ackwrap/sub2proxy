@@ -2,12 +2,38 @@ package components
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/mattn/go-runewidth"
 )
+
+var (
+	toastOSCPattern = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	toastCSIPattern = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+	toastESCPattern = regexp.MustCompile(`\x1b[@-Z\\-_]`)
+)
+
+func sanitizeTerminal(s string) string {
+	s = toastOSCPattern.ReplaceAllString(s, "")
+	s = toastCSIPattern.ReplaceAllString(s, "")
+	s = toastESCPattern.ReplaceAllString(s, "")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
 
 // ToastLevel classifies the severity of a transient toast notification.
 type ToastLevel int
@@ -63,7 +89,7 @@ func RenderToast(t Toast, width int) string {
 		bg = lipgloss.Color("#0C4A6E")
 	}
 
-	raw := icon + strings.ReplaceAll(strings.TrimSpace(t.Message), "\n", " ")
+	raw := icon + strings.TrimSpace(sanitizeTerminal(t.Message))
 	maxInner := width - 2
 	if maxInner < 4 {
 		maxInner = 4

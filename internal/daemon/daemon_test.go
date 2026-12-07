@@ -212,7 +212,12 @@ func TestSettingsFailuresKeepWorkingCoreAndFeed(t *testing.T) {
 		}
 	}
 	feedClient := &http.Client{Timeout: 5 * time.Second}
-	response, err := feedClient.Get("http://" + oldFeed + "/proxies.json")
+	feedReq, err := http.NewRequest(http.MethodGet, "http://"+oldFeed+"/proxies.json", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feedReq.Header.Set("Authorization", "Bearer "+d.RuntimeInfo().Token)
+	response, err := feedClient.Do(feedReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +504,12 @@ func TestDaemonFullWorkflowEndToEnd(t *testing.T) {
 		Transport: &http.Transport{Proxy: nil},
 		Timeout:   5 * time.Second,
 	}
-	feedResp, err := feedClient.Get(fmt.Sprintf("http://%s/proxies.csv", status.FeedAPIListen))
+	feedReq, err := http.NewRequest(http.MethodGet, fmt.Sprintf("http://%s/proxies.csv", status.FeedAPIListen), nil)
+	if err != nil {
+		t.Fatalf("new feed request: %v", err)
+	}
+	feedReq.Header.Set("Authorization", "Bearer "+d.RuntimeInfo().Token)
+	feedResp, err := feedClient.Do(feedReq)
 	if err != nil {
 		t.Fatalf("GET /proxies.csv: %v", err)
 	}

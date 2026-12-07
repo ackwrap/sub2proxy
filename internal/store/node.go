@@ -1,7 +1,9 @@
 package store
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -108,6 +110,11 @@ func scanNode(scanner interface{ Scan(dest ...any) error }) (model.Node, error) 
 	return n, nil
 }
 
+func scopedCollisionUID(subID int64, baseUID string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("sub:%d:%s", subID, baseUID)))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
 func dedupeParsedNodes(parsed []model.ParsedNode) []model.ParsedNode {
 	seen := make(map[string]struct{}, len(parsed))
 	deduped := make([]model.ParsedNode, 0, len(parsed))
@@ -192,25 +199,54 @@ func (s *Store) saveSubscriptionNodes(subID int64, parsed []model.ParsedNode, re
 	defer memberStmt.Close()
 
 	for _, p := range deduped {
-		if _, existed := existingUIDs[p.UID]; !existed {
+		targetUID := p.UID
+		skipNodeWrite := false
+
+		var (
+			existingRawJSON string
+			ownedByOther    int
+		)
+		rowErr := tx.QueryRow(`
+			SELECT n.raw_json,
+			       EXISTS(SELECT 1 FROM subscription_nodes sn WHERE sn.node_uid = n.uid AND sn.subscription_id != ?)
+			FROM nodes n
+			WHERE n.uid = ?`, subID, targetUID,
+		).Scan(&existingRawJSON, &ownedByOther)
+		if rowErr != nil && rowErr != sql.ErrNoRows {
+			return 0, 0, fmt.Errorf("store: check node ownership %q: %w", targetUID, rowErr)
+		}
+		if rowErr == nil && ownedByOther == 1 {
+			if existingRawJSON == p.RawJSON {
+				// Exact same configuration shared across subscriptions: preserve existing node row.
+				skipNodeWrite = true
+			} else {
+				// Divergent configuration colliding with another subscription's UID:
+				// isolate under a subscription-scoped UID so the other subscription is never overwritten.
+				targetUID = scopedCollisionUID(subID, p.UID)
+			}
+		}
+
+		if _, existed := existingUIDs[targetUID]; !existed {
 			added++
 		}
-		delete(existingUIDs, p.UID)
-		if _, err := stmt.Exec(
-			p.UID,
-			p.Type,
-			p.Server,
-			p.ServerPort,
-			p.Raw,
-			p.RawJSON,
-			p.UnsupportedReason,
-			now,
-			now,
-		); err != nil {
-			return 0, 0, fmt.Errorf("store: upsert node %q: %w", p.UID, err)
+		delete(existingUIDs, targetUID)
+		if !skipNodeWrite {
+			if _, err := stmt.Exec(
+				targetUID,
+				p.Type,
+				p.Server,
+				p.ServerPort,
+				p.Raw,
+				p.RawJSON,
+				p.UnsupportedReason,
+				now,
+				now,
+			); err != nil {
+				return 0, 0, fmt.Errorf("store: upsert node %q: %w", targetUID, err)
+			}
 		}
-		if _, err := memberStmt.Exec(subID, p.UID, p.Name); err != nil {
-			return 0, 0, fmt.Errorf("store: upsert membership for node %q: %w", p.UID, err)
+		if _, err := memberStmt.Exec(subID, targetUID, p.Name); err != nil {
+			return 0, 0, fmt.Errorf("store: upsert membership for node %q: %w", targetUID, err)
 		}
 	}
 

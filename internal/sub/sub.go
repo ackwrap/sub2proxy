@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -657,7 +658,37 @@ func (s *Service) fetchHTTP(ctx context.Context, item *model.Subscription) ([]by
 		timeout = defaultHTTPTimeout
 	}
 
-	client := &http.Client{Timeout: timeout}
+	initialURL, err := url.Parse(item.URL)
+	if err != nil || initialURL.Host == "" {
+		return nil, subscriptionUserInfo{}, fmt.Errorf("invalid subscription URL")
+	}
+	allowPrivateRedirect := isPrivateOrLocalHost(ctx, initialURL.Hostname())
+
+	client := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			scheme := strings.ToLower(strings.TrimSpace(req.URL.Scheme))
+			if scheme != "http" && scheme != "https" {
+				return fmt.Errorf("unsupported redirect scheme %q", req.URL.Scheme)
+			}
+			prev := via[len(via)-1]
+			if strings.EqualFold(prev.URL.Scheme, "https") && scheme == "http" {
+				return errors.New("refusing insecure https to http redirect")
+			}
+			if !sameHTTPOrigin(prev.URL, req.URL) {
+				req.Header.Del("Referer")
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+			}
+			if !allowPrivateRedirect && isPrivateOrLocalHost(req.Context(), req.URL.Hostname()) {
+				return errors.New("refusing redirect to loopback or private network address")
+			}
+			return nil
+		},
+	}
 	if item.UseProxy {
 		proxyRaw := ""
 		if s.proxyURLProvider != nil {
@@ -710,6 +741,47 @@ func (s *Service) fetchHTTP(ctx context.Context, item *model.Subscription) ([]by
 
 	info := parseSubscriptionUserInfo(resp.Header.Get("Subscription-Userinfo"))
 	return body, info, nil
+}
+
+func sameHTTPOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+func isPrivateOrLocalHost(ctx context.Context, host string) bool {
+	clean := strings.Trim(strings.TrimSpace(strings.ToLower(host)), "[]")
+	if clean == "" || clean == "localhost" || strings.HasSuffix(clean, ".localhost") || strings.HasSuffix(clean, ".local") {
+		return true
+	}
+	if ip := net.ParseIP(clean); ip != nil {
+		return isNonPublicIP(ip)
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, clean)
+	if err != nil {
+		return false
+	}
+	for _, addr := range addrs {
+		if isNonPublicIP(addr.IP) {
+			return true
+		}
+	}
+	return false
+}
+
+func isNonPublicIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() ||
+		ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified()
 }
 
 // parseSubscriptionUserInfo parses standard Clash/airport "Subscription-Userinfo" header values:

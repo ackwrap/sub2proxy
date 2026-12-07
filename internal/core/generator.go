@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"slices"
 	"strconv"
 	"strings"
@@ -101,15 +102,20 @@ func GenerateConfig(input ConfigInput) ([]byte, ConfigMeta, error) {
 		}
 
 		proto := strings.ToLower(strings.TrimSpace(node.Type))
+		if reason := strings.TrimSpace(node.UnsupportedReason); reason != "" {
+			meta.SkippedNodes[node.UID] = reason
+			continue
+		}
 		if input.EmbeddedMode {
-			if reason := strings.TrimSpace(node.UnsupportedReason); reason != "" {
-				meta.SkippedNodes[node.UID] = reason
-				continue
-			}
 			if proto != "" && !IsEmbeddedProtocolSupported(proto) {
 				meta.SkippedNodes[node.UID] = EmbeddedProtocolUnsupportedReason(proto)
 				continue
 			}
+		} else if proto != "" && !isSafeExternalProtocol(proto) {
+			reason := fmt.Sprintf("protocol %q is blocked for untrusted subscriptions", proto)
+			meta.SkippedNodes[node.UID] = reason
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("node %s (%s): %s", node.UID, node.DisplayName(), reason))
+			continue
 		}
 
 		if strings.TrimSpace(node.RawJSON) == "" {
@@ -138,11 +144,32 @@ func GenerateConfig(input ConfigInput) ([]byte, ConfigMeta, error) {
 		}
 
 		canonicalProto := NormalizeProtocolForCore(proto)
-		if input.EmbeddedMode && !IsEmbeddedProtocolSupported(canonicalProto) {
-			meta.SkippedNodes[node.UID] = EmbeddedProtocolUnsupportedReason(proto)
+		if input.EmbeddedMode {
+			if !IsEmbeddedProtocolSupported(canonicalProto) {
+				meta.SkippedNodes[node.UID] = EmbeddedProtocolUnsupportedReason(proto)
+				continue
+			}
+		} else if !isSafeExternalProtocol(canonicalProto) {
+			reason := fmt.Sprintf("protocol %q is blocked for untrusted subscriptions", proto)
+			meta.SkippedNodes[node.UID] = reason
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("node %s (%s): %s", node.UID, node.DisplayName(), reason))
 			continue
 		}
 		rawMap["type"] = canonicalProto
+
+		if badField := findForbiddenLocalPathField(rawMap, ""); badField != "" {
+			reason := fmt.Sprintf("local filesystem or executable path field %q is not allowed in subscription nodes", badField)
+			meta.SkippedNodes[node.UID] = reason
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("node %s (%s): %s", node.UID, node.DisplayName(), reason))
+			continue
+		}
+
+		if canonicalProto == "ssh" && !hasNonEmptyStringList(rawMap["host_key"]) {
+			reason := "ssh outbound requires host_key to verify server identity"
+			meta.SkippedNodes[node.UID] = reason
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("node %s (%s): %s", node.UID, node.DisplayName(), reason))
+			continue
+		}
 
 		if udpVal, ok := rawMap["udp"]; ok {
 			if b, isBool := udpVal.(bool); isBool && !b {
@@ -363,6 +390,8 @@ func GenerateConfig(input ConfigInput) ([]byte, ConfigMeta, error) {
 	// Assemble inbounds and corresponding routing rules.
 	inbounds := make([]map[string]any, 0, len(input.Bindings))
 	bindingRules := make([]map[string]any, 0, len(input.Bindings))
+	loopbackInTags := make([]string, 0, len(input.Bindings))
+	nonLoopbackInTags := make([]string, 0, len(input.Bindings))
 	seenListenPort := make(map[string]struct{}, len(input.Bindings))
 
 	for _, b := range input.Bindings {
@@ -414,6 +443,12 @@ func GenerateConfig(input ConfigInput) ([]byte, ConfigMeta, error) {
 			listen = "127.0.0.1"
 		}
 
+		isLoopback := IsLoopbackListen(listen)
+		if !isLoopback && (strings.TrimSpace(b.Username) == "" || strings.TrimSpace(b.Password) == "") {
+			meta.Warnings = append(meta.Warnings, fmt.Sprintf("binding id=%d port=%d refused: non-loopback listen %q requires both username and password", b.ID, b.Port, listen))
+			continue
+		}
+
 		listenKey := fmt.Sprintf("%s:%d", listen, b.Port)
 		if _, dup := seenListenPort[listenKey]; dup {
 			meta.Warnings = append(meta.Warnings, fmt.Sprintf("binding id=%d duplicates listener %s; skipped", b.ID, listenKey))
@@ -423,6 +458,11 @@ func GenerateConfig(input ConfigInput) ([]byte, ConfigMeta, error) {
 
 		inTag := InboundTag(b.ID)
 		meta.InboundTags[b.ID] = inTag
+		if isLoopback {
+			loopbackInTags = append(loopbackInTags, inTag)
+		} else {
+			nonLoopbackInTags = append(nonLoopbackInTags, inTag)
+		}
 
 		inObj := map[string]any{
 			"type":        proto,
@@ -445,11 +485,19 @@ func GenerateConfig(input ConfigInput) ([]byte, ConfigMeta, error) {
 		})
 	}
 
-	rules := make([]map[string]any, 0, len(bindingRules)+1)
-	if input.Settings.BypassLAN {
+	rules := make([]map[string]any, 0, len(bindingRules)+2)
+	if input.Settings.BypassLAN && len(loopbackInTags) > 0 {
 		rules = append(rules, map[string]any{
+			"inbound":       loopbackInTags,
 			"ip_is_private": true,
 			"outbound":      "direct",
+		})
+	}
+	if len(nonLoopbackInTags) > 0 {
+		rules = append(rules, map[string]any{
+			"inbound":       nonLoopbackInTags,
+			"ip_is_private": true,
+			"action":        "reject",
 		})
 	}
 	rules = append(rules, bindingRules...)
@@ -499,6 +547,126 @@ func normalizeLogLevel(level string) string {
 	default:
 		return "info"
 	}
+}
+
+// IsLoopbackListen reports whether listen refers strictly to a loopback interface.
+func IsLoopbackListen(listen string) bool {
+	host := strings.Trim(strings.TrimSpace(listen), "[]")
+	if host == "" {
+		return true
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isSafeExternalProtocol(proto string) bool {
+	switch NormalizeProtocolForCore(proto) {
+	case "shadowsocks", "shadowsocksr", "vmess", "vless", "trojan",
+		"hysteria", "hysteria2", "tuic", "anytls", "naive", "snell",
+		"socks", "http", "wireguard", "ssh", "shadowtls", "juicity", "mieru":
+		return true
+	default:
+		return false
+	}
+}
+
+var forbiddenLocalPathKeys = map[string]struct{}{
+	"executable_path":         {},
+	"executable-path":         {},
+	"data_directory":          {},
+	"data-directory":          {},
+	"torrc":                   {},
+	"private_key_path":        {},
+	"private-key-path":        {},
+	"certificate_path":        {},
+	"certificate-path":        {},
+	"client_certificate_path": {},
+	"client-certificate-path": {},
+	"client_key_path":         {},
+	"client-key-path":         {},
+	"config_path":             {},
+	"config-path":             {},
+	"key_path":                {},
+	"key-path":                {},
+	"cert_path":               {},
+	"cert-path":               {},
+	"ca_path":                 {},
+	"ca-path":                 {},
+	"ca_cert_path":            {},
+	"ca-cert-path":            {},
+	"credential_path":         {},
+	"credential-path":         {},
+}
+
+func findForbiddenLocalPathField(rawMap map[string]any, prefix string) string {
+	for k, v := range rawMap {
+		lower := strings.ToLower(strings.TrimSpace(k))
+		fullKey := k
+		if prefix != "" {
+			fullKey = prefix + "." + k
+		}
+		if _, banned := forbiddenLocalPathKeys[lower]; banned && hasNonEmptyValue(v) {
+			return fullKey
+		}
+		if prefix != "transport" && (strings.HasSuffix(lower, "_path") || strings.HasSuffix(lower, "-path")) && hasNonEmptyValue(v) {
+			return fullKey
+		}
+		switch nested := v.(type) {
+		case map[string]any:
+			if found := findForbiddenLocalPathField(nested, fullKey); found != "" {
+				return found
+			}
+		case []any:
+			for _, elem := range nested {
+				if elemMap, ok := elem.(map[string]any); ok {
+					if found := findForbiddenLocalPathField(elemMap, fullKey); found != "" {
+						return found
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func hasNonEmptyValue(v any) bool {
+	switch val := v.(type) {
+	case nil:
+		return false
+	case string:
+		return strings.TrimSpace(val) != ""
+	case []string:
+		return len(val) > 0
+	case []any:
+		return len(val) > 0
+	case map[string]any:
+		return len(val) > 0
+	default:
+		return true
+	}
+}
+
+func hasNonEmptyStringList(v any) bool {
+	switch val := v.(type) {
+	case string:
+		return strings.TrimSpace(val) != ""
+	case []string:
+		for _, s := range val {
+			if strings.TrimSpace(s) != "" {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range val {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // normalizeEmbeddedTLSForCore strips tls.certificate_sha256 (leaf-certificate DER SHA-256 pin

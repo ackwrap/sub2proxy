@@ -2,6 +2,7 @@ package exporter
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +33,7 @@ type FeedServer struct {
 	server     *http.Server
 	listener   net.Listener
 	configAddr string
+	authToken  string
 }
 
 // NewFeedServer constructs a new FeedServer backed by provider.
@@ -41,12 +43,41 @@ func NewFeedServer(provider FeedProvider) *FeedServer {
 	}
 }
 
+// SetAuthToken configures a Bearer / X-API-Key token required for credential-bearing
+// feed endpoints (/proxies.csv, /proxies.json, /proxies.txt). /health remains accessible.
+func (s *FeedServer) SetAuthToken(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.authToken = strings.TrimSpace(token)
+}
+
+func (s *FeedServer) authorizeFeedRequest(w http.ResponseWriter, r *http.Request) bool {
+	s.mu.Lock()
+	expected := s.authToken
+	s.mu.Unlock()
+	if expected == "" {
+		return true
+	}
+	provided := ""
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		provided = strings.TrimSpace(auth[7:])
+	} else if apiKey := strings.TrimSpace(r.Header.Get("X-API-Key")); apiKey != "" {
+		provided = apiKey
+	}
+	if len(provided) == len(expected) && subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1 {
+		return true
+	}
+	w.Header().Set("WWW-Authenticate", `Bearer realm="sub2proxy-feed"`)
+	writeFeedError(w, http.StatusUnauthorized, "unauthorized", "feed requires Authorization: Bearer <token>")
+	return false
+}
+
 // Handler returns the read-only HTTP handler serving all feed endpoints.
 func (s *FeedServer) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/proxies.csv", s.handleCSV)
-	mux.HandleFunc("/proxies.json", s.handleJSON)
-	mux.HandleFunc("/proxies.txt", s.handleTXT)
+	mux.HandleFunc("/proxies.csv", s.requireAuth(s.handleCSV))
+	mux.HandleFunc("/proxies.json", s.requireAuth(s.handleJSON))
+	mux.HandleFunc("/proxies.txt", s.requireAuth(s.handleTXT))
 	mux.HandleFunc("/health", s.handleHealth)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, err := net.SplitHostPort(r.Host)
@@ -59,6 +90,15 @@ func (s *FeedServer) Handler() http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
+}
+
+func (s *FeedServer) requireAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.authorizeFeedRequest(w, r) {
+			return
+		}
+		next(w, r)
+	}
 }
 
 // Start starts the HTTP feed server on listenAddr (defaulting to 127.0.0.1:38470).

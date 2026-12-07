@@ -515,6 +515,18 @@ func (s *Service) UpdateBinding(id int64, req model.PortBindingUpdateRequest) (*
 		targetListen = strings.TrimSpace(*req.Listen)
 		req.Listen = &targetListen
 	}
+	targetUsername := existing.Username
+	if req.Username != nil {
+		targetUsername = strings.TrimSpace(*req.Username)
+	}
+	targetPassword := existing.Password
+	if req.Password != nil {
+		targetPassword = strings.TrimSpace(*req.Password)
+	}
+	if !isLoopbackListen(targetListen) && (targetUsername == "" || targetPassword == "") {
+		s.mu.Unlock()
+		return nil, errors.New("pool: non-loopback listen address requires both username and password")
+	}
 
 	targetEnabled := existing.Enabled
 	if req.Enabled != nil {
@@ -674,6 +686,14 @@ func (s *Service) normalizeAndValidateRequest(
 		}
 		if out.AuthUsername == "" && out.AuthPassword == "" {
 			return out, errors.New("pool: auth_mode=shared requires auth_username or auth_password")
+		}
+	}
+	if !isLoopbackListen(out.Listen) {
+		if out.AuthMode == "none" {
+			return out, errors.New("pool: non-loopback listen address requires authentication (auth_mode=random or shared)")
+		}
+		if out.AuthMode == "shared" && (strings.TrimSpace(out.AuthUsername) == "" || strings.TrimSpace(out.AuthPassword) == "") {
+			return out, errors.New("pool: non-loopback listen address with shared auth requires both auth_username and auth_password")
 		}
 	}
 
@@ -1330,4 +1350,13 @@ func bindingsEqual(a, b []model.PortBinding) bool {
 		counts[k]--
 	}
 	return true
+}
+
+func isLoopbackListen(listen string) bool {
+	host := strings.Trim(strings.TrimSpace(listen), "[]")
+	if host == "" || strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

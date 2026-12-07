@@ -421,17 +421,17 @@ func renderCSV(bindings []model.PortBinding, req model.ExportRequest, template s
 				e.HTTPURL,
 				e.Username,
 				e.Password,
-				e.PoolName,
+				sanitizeCSVCell(e.PoolName),
 				e.BindType,
-				e.GroupName,
-				e.Subscription,
-				e.NodeName,
-				e.NodeType,
+				sanitizeCSVCell(e.GroupName),
+				sanitizeCSVCell(e.Subscription),
+				sanitizeCSVCell(e.NodeName),
+				sanitizeCSVCell(e.NodeType),
 				strconv.Itoa(e.LatencyMS),
 				e.Status,
 				e.ExitIP,
-				e.Country,
-				e.ASN,
+				sanitizeCSVCell(e.Country),
+				sanitizeCSVCell(e.ASN),
 				e.NodeUID,
 			}
 			if err := w.Write(row); err != nil {
@@ -470,8 +470,8 @@ func renderCSV(bindings []model.PortBinding, req model.ExportRequest, template s
 				strconv.Itoa(b.Port),
 				b.Username,
 				b.Password,
-				tag,
-				b.ExitCountry,
+				sanitizeCSVCell(tag),
+				sanitizeCSVCell(b.ExitCountry),
 			}
 			if err := w.Write(row); err != nil {
 				return "", 0, err
@@ -486,6 +486,25 @@ func renderCSV(bindings []model.PortBinding, req model.ExportRequest, template s
 		return "", 0, err
 	}
 	return buf.String(), len(bindings), nil
+}
+
+// sanitizeCSVCell neutralizes spreadsheet formula injection (CWE-1236) in untrusted
+// metadata cells by prefixing formula-triggering values with a leading single quote.
+func sanitizeCSVCell(val string) string {
+	if val == "" {
+		return val
+	}
+	trimmed := strings.TrimLeft(val, " \t\r\n")
+	if trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@':
+			return "'" + val
+		}
+	}
+	if val[0] == '\t' || val[0] == '\r' {
+		return "'" + val
+	}
+	return val
 }
 
 func renderJSON(bindings []model.PortBinding, req model.ExportRequest, settings model.Settings, now int64) (string, int, error) {

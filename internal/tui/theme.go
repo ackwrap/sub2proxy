@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -139,11 +140,38 @@ func PadLeft(s string, width int) string {
 	return t
 }
 
+var (
+	ansiOSCPattern = regexp.MustCompile(`\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)`)
+	ansiCSIPattern = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+	ansiESCPattern = regexp.MustCompile(`\x1b[@-Z\\-_]`)
+)
+
+// SanitizeTerminalText strips ANSI/VT100 escape sequences and C0/C1 control characters
+// so untrusted remote node names, logs, or errors cannot manipulate terminal state.
+func SanitizeTerminalText(s string) string {
+	if s == "" {
+		return ""
+	}
+	s = ansiOSCPattern.ReplaceAllString(s, "")
+	s = ansiCSIPattern.ReplaceAllString(s, "")
+	s = ansiESCPattern.ReplaceAllString(s, "")
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			b.WriteByte(' ')
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 func sanitizeSingleLine(s string) string {
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
-	s = strings.ReplaceAll(s, "\t", " ")
-	return s
+	return SanitizeTerminalText(s)
 }
 
 // FormatLatency renders a color-coded latency cell padded to width.

@@ -624,7 +624,18 @@ func TestFullPipelineE2E(t *testing.T) {
 		Transport: &http.Transport{Proxy: nil},
 	}
 
-	feedCSVResp, err := feedHTTP.Get("http://" + st.FeedAPIListen + "/proxies.csv?alive=1")
+	feedUnauthResp, err := feedHTTP.Get("http://" + st.FeedAPIListen + "/proxies.csv?alive=1")
+	if err != nil {
+		t.Fatalf("GET unauth feed /proxies.csv: %v", err)
+	}
+	_ = feedUnauthResp.Body.Close()
+	if feedUnauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected unauthenticated feed /proxies.csv -> 401, got %d", feedUnauthResp.StatusCode)
+	}
+
+	csvReq, _ := http.NewRequest(http.MethodGet, "http://"+st.FeedAPIListen+"/proxies.csv?alive=1", nil)
+	csvReq.Header.Set("Authorization", "Bearer "+info.Token)
+	feedCSVResp, err := feedHTTP.Do(csvReq)
 	if err != nil {
 		t.Fatalf("GET feed /proxies.csv: %v", err)
 	}
@@ -638,7 +649,9 @@ func TestFullPipelineE2E(t *testing.T) {
 		t.Fatalf("expected 5 lines from feed /proxies.csv, got err=%v lines=%d", err, len(feedCSVRows))
 	}
 
-	feedJSONResp, err := feedHTTP.Get("http://" + st.FeedAPIListen + "/proxies.json")
+	jsonReq, _ := http.NewRequest(http.MethodGet, "http://"+st.FeedAPIListen+"/proxies.json", nil)
+	jsonReq.Header.Set("Authorization", "Bearer "+info.Token)
+	feedJSONResp, err := feedHTTP.Do(jsonReq)
 	if err != nil {
 		t.Fatalf("GET feed /proxies.json: %v", err)
 	}

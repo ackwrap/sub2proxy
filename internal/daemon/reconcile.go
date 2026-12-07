@@ -63,6 +63,13 @@ func (d *Daemon) stopReconciler() {
 // sing-box config, starts/reloads the core, executes auto-sync export targets, and broadcasts
 // live state events.
 func (d *Daemon) ReconcileNow() error {
+	d.debounceMu.Lock()
+	if d.debounceTimer != nil {
+		d.debounceTimer.Stop()
+		d.debounceTimer = nil
+	}
+	d.debounceMu.Unlock()
+
 	_, err := d.reconcile(d.baseCtx())
 	return err
 }

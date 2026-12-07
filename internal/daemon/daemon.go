@@ -83,6 +83,7 @@ type Daemon struct {
 
 	selectMu             sync.Mutex
 	suppressGroupTrigger atomic.Bool
+	suppressPoolTrigger  atomic.Int32
 
 	exportMu       sync.RWMutex
 	lastExportPath string
@@ -244,6 +245,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		d.logs.Add("app", level, module, msg)
 	})
 	d.feedServer = exporter.NewFeedServer(d)
+	d.feedServer.SetAuthToken(token)
 
 	// Control plane HTTP + WebSocket server.
 	d.ctrlServer = control.NewServer(d, token, hub)
@@ -484,7 +486,7 @@ func (d *Daemon) onGroupChanged() {
 }
 
 func (d *Daemon) onPoolChanged() {
-	if d.inDynamicReconcile.Load() {
+	if d.inDynamicReconcile.Load() || d.suppressPoolTrigger.Load() > 0 {
 		return
 	}
 	d.ScheduleReconcile()
@@ -983,19 +985,49 @@ func (d *Daemon) ListPools() ([]model.ProxyPool, error) {
 }
 
 func (d *Daemon) CreatePool(req model.ProxyPoolRequest) (*model.ProxyPool, error) {
-	return d.poolSvc.CreatePool(req)
+	d.suppressPoolTrigger.Add(1)
+	poolItem, err := d.poolSvc.CreatePool(req)
+	d.suppressPoolTrigger.Add(-1)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.reconcilePoolMutation(false); err != nil {
+		return nil, err
+	}
+	return poolItem, nil
 }
 
 func (d *Daemon) UpdatePool(id int64, req model.ProxyPoolRequest) (*model.ProxyPool, error) {
-	return d.poolSvc.UpdatePool(id, req)
+	d.suppressPoolTrigger.Add(1)
+	poolItem, err := d.poolSvc.UpdatePool(id, req)
+	d.suppressPoolTrigger.Add(-1)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.reconcilePoolMutation(true); err != nil {
+		return nil, err
+	}
+	return poolItem, nil
 }
 
 func (d *Daemon) DeletePool(id int64) error {
-	return d.poolSvc.DeletePool(id)
+	d.suppressPoolTrigger.Add(1)
+	err := d.poolSvc.DeletePool(id)
+	d.suppressPoolTrigger.Add(-1)
+	if err != nil {
+		return err
+	}
+	return d.reconcilePoolMutation(true)
 }
 
 func (d *Daemon) RebuildPool(id int64) ([]model.PortBinding, error) {
-	if _, err := d.poolSvc.RebuildPool(id); err != nil {
+	d.suppressPoolTrigger.Add(1)
+	_, err := d.poolSvc.RebuildPool(id)
+	d.suppressPoolTrigger.Add(-1)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.reconcilePoolMutation(true); err != nil {
 		return nil, err
 	}
 	return d.poolSvc.ListBindings(id)
@@ -1010,11 +1042,54 @@ func (d *Daemon) ListBindings(poolID int64) ([]model.PortBinding, error) {
 }
 
 func (d *Daemon) UpdateBinding(id int64, req model.PortBindingUpdateRequest) (*model.PortBinding, error) {
-	return d.poolSvc.UpdateBinding(id, req)
+	d.suppressPoolTrigger.Add(1)
+	updated, err := d.poolSvc.UpdateBinding(id, req)
+	d.suppressPoolTrigger.Add(-1)
+	if err != nil {
+		return nil, err
+	}
+	revokesAccess := (req.Enabled != nil && !*req.Enabled) ||
+		req.Username != nil ||
+		req.Password != nil ||
+		req.Listen != nil ||
+		req.Port != nil
+	if err := d.reconcilePoolMutation(revokesAccess); err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 func (d *Daemon) DeleteBinding(id int64) error {
-	return d.poolSvc.DeleteBinding(id)
+	d.suppressPoolTrigger.Add(1)
+	err := d.poolSvc.DeleteBinding(id)
+	d.suppressPoolTrigger.Add(-1)
+	if err != nil {
+		return err
+	}
+	return d.reconcilePoolMutation(true)
+}
+
+// reconcilePoolMutation synchronously applies pool/binding changes to sing-box.
+// When revokesAccess is true (e.g. disabling/deleting ports or rotating credentials)
+// and core reload fails, the stale core is stopped fail-closed so revoked listeners
+// or old passwords cannot keep accepting traffic.
+func (d *Daemon) reconcilePoolMutation(revokesAccess bool) error {
+	if !d.coreMgr.IsRunning() && d.isStopping() {
+		return nil
+	}
+	err := d.ReconcileNow()
+	if err == nil {
+		return nil
+	}
+	if revokesAccess && d.coreMgr.IsRunning() {
+		d.logf("app", "error", "reconcile", "stopping stale core fail-closed after access-revoking reload error: %s", core.RedactMessage(err.Error()))
+		_ = d.coreMgr.Stop()
+		d.bindingMu.Lock()
+		d.activeBindings = nil
+		d.bindingMu.Unlock()
+		d.broadcastCoreState()
+	}
+	return err
 }
 
 // --- control.Backend: Probes ---
