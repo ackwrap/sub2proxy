@@ -220,9 +220,7 @@ func (d *Daemon) applyCoreCandidate(ctx context.Context, candidate coreCandidate
 	changed := replacement != nil || !d.coreMgr.IsRunning() ||
 		!bytes.Equal(candidate.config, d.coreMgr.ActiveConfig())
 	if changed {
-		for _, warn := range candidate.meta.Warnings {
-			d.logf("app", "warn", "core", "%s", warn)
-		}
+		d.emitChangedCoreWarnings(candidate.meta.Warnings)
 		if err := writeFileAtomic(d.paths.CandidateConfigPath(), candidate.config, 0o600); err != nil {
 			d.logf("app", "warn", "reconcile", "write candidate config failed: %v", err)
 		}
@@ -256,6 +254,29 @@ func (d *Daemon) applyCoreCandidate(ctx context.Context, candidate coreCandidate
 		d.wakeTrafficMonitor()
 	}
 	return nil
+}
+
+func (d *Daemon) emitChangedCoreWarnings(warnings []string) {
+	next := make(map[string]struct{}, len(warnings))
+	var toEmit []string
+
+	d.warnMu.Lock()
+	prev := d.prevCoreWarnings
+	for _, warn := range warnings {
+		if _, dup := next[warn]; dup {
+			continue
+		}
+		next[warn] = struct{}{}
+		if _, alreadyLogged := prev[warn]; !alreadyLogged {
+			toEmit = append(toEmit, warn)
+		}
+	}
+	d.prevCoreWarnings = next
+	d.warnMu.Unlock()
+
+	for _, warn := range toEmit {
+		d.logf("app", "warn", "core", "%s", warn)
+	}
 }
 
 func extractOffendingNodeUID(errMsg string) string {

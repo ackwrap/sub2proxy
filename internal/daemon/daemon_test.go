@@ -807,3 +807,114 @@ doneWait:
 		t.Fatalf("expected group.updated WebSocket event when AutoGroupOnSync creates groups")
 	}
 }
+
+func TestDynamicMaxCountPoolReconcilesOnProbeStateChange(t *testing.T) {
+	d, err := New(Options{DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("New daemon: %v", err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatalf("Start daemon: %v", err)
+	}
+	defer func() { _ = d.Stop() }()
+
+	rt := d.RuntimeInfo()
+	client := control.NewClient(rt.ControlAddr, rt.Token)
+
+	// Import 2 nodes initially unprobed (status=unknown, latency=0).
+	if _, err := client.ImportManual(model.ManualImportRequest{
+		Name: "maxcount-reconcile",
+		Content: strings.Join([]string{
+			"ss://YWVzLTI1Ni1nY206cGFzc3dvcmQx@198.51.100.31:8388#US-Node-A",
+			"ss://YWVzLTI1Ni1nY206cGFzc3dvcmQy@198.51.100.32:8389#US-Node-B",
+		}, "\n"),
+	}); err != nil {
+		t.Fatalf("ImportManual: %v", err)
+	}
+
+	nodes, err := client.ListNodes(model.NodeFilter{})
+	if err != nil || len(nodes) != 2 {
+		t.Fatalf("ListNodes: len=%d err=%v", len(nodes), err)
+	}
+	// Sort by UID ascending to identify which node initially wins the single MaxCount=1 slot.
+	firstUID, secondUID := nodes[0].UID, nodes[1].UID
+	if secondUID < firstUID {
+		firstUID, secondUID = secondUID, firstUID
+	}
+
+	startPort := pickFreeStartPort(t)
+	en := true
+	poolItem, err := client.CreatePool(model.ProxyPoolRequest{
+		Name:       "pool-max1",
+		Kind:       "batch",
+		SourceType: "all",
+		Protocol:   "mixed",
+		Listen:     "127.0.0.1",
+		StartPort:  startPort,
+		MaxCount:   1,
+		SyncMode:   "dynamic",
+		Enabled:    &en,
+	})
+	if err != nil {
+		t.Fatalf("CreatePool: %v", err)
+	}
+
+	bindings, err := client.ListBindings(poolItem.ID)
+	if err != nil || len(bindings) != 1 {
+		t.Fatalf("expected 1 initial binding, got %d (err=%v)", len(bindings), err)
+	}
+	if bindings[0].TargetRef != firstUID {
+		t.Fatalf("expected initial unprobed binding to pick lower UID %s, got %s", firstUID, bindings[0].TargetRef)
+	}
+
+	// Simulate probe completion where secondUID is fast & alive (30ms) while firstUID is slow (4000ms).
+	now := time.Now().Unix()
+	if err := d.store.UpdateNodeProbe(firstUID, "alive", 4000, now); err != nil {
+		t.Fatalf("UpdateNodeProbe firstUID: %v", err)
+	}
+	if err := d.store.UpdateNodeProbe(secondUID, "alive", 30, now); err != nil {
+		t.Fatalf("UpdateNodeProbe secondUID: %v", err)
+	}
+	d.onProbeStateChanged()
+
+	deadline := time.Now().Add(4 * time.Second)
+	promoted := false
+	for time.Now().Before(deadline) {
+		bList, err := client.ListBindings(poolItem.ID)
+		if err == nil && len(bList) == 1 && bList[0].TargetRef == secondUID {
+			promoted = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !promoted {
+		bList, _ := client.ListBindings(poolItem.ID)
+		t.Fatalf("expected dynamic MaxCount pool to promote faster 30ms node %s after probe, bindings=%+v", secondUID, bList)
+	}
+}
+
+func TestEmitChangedCoreWarningsDeduplicatesRepeatedWarnings(t *testing.T) {
+	hub := control.NewEventHub()
+	defer hub.Close()
+
+	d := &Daemon{
+		logs: NewLogStore(50, hub),
+	}
+
+	d.emitChangedCoreWarnings([]string{"warn-a", "warn-b", "warn-a"})
+	if got := len(d.logs.List("warn", "", 0)); got != 2 {
+		t.Fatalf("expected 2 unique warnings on first reconcile, got %d", got)
+	}
+
+	// Re-emitting identical warnings should not append duplicate log entries.
+	d.emitChangedCoreWarnings([]string{"warn-a", "warn-b"})
+	if got := len(d.logs.List("warn", "", 0)); got != 2 {
+		t.Fatalf("expected unchanged warnings to be suppressed, got %d log entries", got)
+	}
+
+	// A newly introduced warning should still be logged once.
+	d.emitChangedCoreWarnings([]string{"warn-b", "warn-c"})
+	if got := len(d.logs.List("warn", "", 0)); got != 3 {
+		t.Fatalf("expected new warning warn-c to be logged (total 3), got %d", got)
+	}
+}

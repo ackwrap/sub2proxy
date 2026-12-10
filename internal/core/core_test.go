@@ -1051,3 +1051,54 @@ func TestEmbeddedCertificateSHA256AndBadNodeIsolation(t *testing.T) {
 		t.Fatalf("embedded sing-box rejected config after compatibility normalization and bad-node isolation: %v\n%s", err, string(cfgBytes))
 	}
 }
+
+func TestEmbeddedLogWriterStripsANSIAndDowngradesBenignQUICClose(t *testing.T) {
+	type captured struct {
+		level string
+		msg   string
+	}
+	var got []captured
+	emit := func(level, message string) {
+		got = append(got, captured{level: level, msg: message})
+	}
+
+	benignANSI := "\x1b[31mERROR\x1b[0m[0006] [\x1b[38;5;47m3541296159\x1b[0m 415ms] connection: connection upload closed: stream 12 canceled by remote with error code 0"
+	realErrANSI := "\x1b[31mERROR\x1b[0m[0007] outbound/hysteria2: auth failed for secret-tok-123: stream 12 canceled by remote with error code 256"
+
+	infoWriter := &embeddedLogWriter{
+		level:  sblog.LevelInfo,
+		emit:   emit,
+		secret: "secret-tok-123",
+	}
+	infoWriter.WriteMessage(sblog.LevelError, benignANSI)  // downgraded to Debug -> suppressed at Info
+	infoWriter.WriteMessage(sblog.LevelError, realErrANSI) // kept as Error, ANSI stripped & redacted
+
+	if len(got) != 1 {
+		t.Fatalf("expected 1 emitted log at info level, got %d: %+v", len(got), got)
+	}
+	if got[0].level != "error" {
+		t.Fatalf("expected error level for real failure, got %q", got[0].level)
+	}
+	if strings.Contains(got[0].msg, "\x1b") {
+		t.Fatalf("expected ANSI escape codes stripped, got %q", got[0].msg)
+	}
+	if strings.Contains(got[0].msg, "secret-tok-123") {
+		t.Fatalf("expected secret redacted, got %q", got[0].msg)
+	}
+
+	got = nil
+	debugWriter := &embeddedLogWriter{
+		level: sblog.LevelDebug,
+		emit:  emit,
+	}
+	debugWriter.WriteMessage(sblog.LevelError, benignANSI)
+	if len(got) != 1 || got[0].level != "debug" {
+		t.Fatalf("expected benign QUIC close emitted at debug level, got %+v", got)
+	}
+	if strings.Contains(got[0].msg, "\x1b") || strings.HasPrefix(got[0].msg, "ERROR[") {
+		t.Fatalf("expected clean DEBUG prefix without ANSI codes, got %q", got[0].msg)
+	}
+	if lvl := inferSingboxLogLevel(StripANSI(benignANSI)); lvl != "debug" {
+		t.Fatalf("expected external log level inference to downgrade benign QUIC close to debug, got %q", lvl)
+	}
+}

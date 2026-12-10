@@ -443,7 +443,7 @@ func streamProcessLogs(r io.Reader, secret string, cb LogCallback, capture func(
 	buf := make([]byte, 0, 64*1024)
 	scanner.Buffer(buf, 512*1024)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		line := strings.TrimSpace(StripANSI(scanner.Text()))
 		if line == "" {
 			continue
 		}
@@ -458,6 +458,9 @@ func streamProcessLogs(r io.Reader, secret string, cb LogCallback, capture func(
 }
 
 func inferSingboxLogLevel(line string) string {
+	if IsBenignCoreStreamClose(line) {
+		return "debug"
+	}
 	upper := strings.ToUpper(line)
 	switch {
 	case strings.Contains(upper, "FATAL"), strings.Contains(upper, "PANIC"), strings.Contains(upper, "ERROR"):

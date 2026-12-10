@@ -19,6 +19,7 @@ var (
 	reProxyURIUser  = regexp.MustCompile(`(?i)\b((?:trojan|vless|ss|ssr|hy2|hysteria2)://)([^:@/\s]+)(@)`)
 	rePlainSecretKV = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|private_key|preshared_key|pre_shared_key|obfs_password|auth_str|api_key|access_token|passphrase)(\s*[:=]\s*)([^\s,"'}\];]+)`)
 	reUUID          = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
+	reANSI          = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 )
 
 var sensitiveConfigKeys = map[string]struct{}{
@@ -116,4 +117,22 @@ func collectConfigSecrets(v any, out *[]string) {
 			collectConfigSecrets(item, out)
 		}
 	}
+}
+
+// StripANSI removes terminal ANSI CSI escape sequences (such as colors emitted by
+// sing-box's platform log formatter) from msg.
+func StripANSI(msg string) string {
+	if msg == "" || !strings.Contains(msg, "\x1b") {
+		return msg
+	}
+	return reANSI.ReplaceAllString(msg, "")
+}
+
+// IsBenignCoreStreamClose reports whether msg is a normal QUIC stream teardown
+// notice (e.g. Hysteria2/TUIC remote STOP_SENDING with application error code 0)
+// that stock sing-box logs at ERROR level.
+func IsBenignCoreStreamClose(msg string) bool {
+	return (strings.Contains(msg, "connection upload closed:") ||
+		strings.Contains(msg, "connection download closed:")) &&
+		strings.Contains(msg, "canceled by remote with error code 0")
 }

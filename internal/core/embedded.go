@@ -273,10 +273,23 @@ type embeddedLogWriter struct {
 }
 
 func (w *embeddedLogWriter) WriteMessage(level sblog.Level, message string) {
-	if w.emit == nil || level > w.level {
+	if w.emit == nil {
 		return
 	}
-	w.emit(sblog.FormatLevel(level), RedactMessage(message, w.secret))
+	clean := strings.TrimSpace(StripANSI(message))
+	if clean == "" {
+		return
+	}
+	if IsBenignCoreStreamClose(clean) {
+		level = sblog.LevelDebug
+		if strings.HasPrefix(clean, "ERROR[") {
+			clean = "DEBUG[" + clean[len("ERROR["):]
+		}
+	}
+	if level > w.level {
+		return
+	}
+	w.emit(sblog.FormatLevel(level), RedactMessage(clean, w.secret))
 }
 
 // AllocateLoopbackAddr picks an ephemeral available TCP loopback address (127.0.0.1:<port>).

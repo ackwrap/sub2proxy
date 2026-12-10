@@ -29,7 +29,7 @@ import (
 )
 
 // Version is the default daemon version reported in RuntimeInfo and DaemonStatus.
-const Version = "0.1.0"
+const Version = "1.0.1"
 
 // Compile-time interface assertions.
 var (
@@ -78,8 +78,10 @@ type Daemon struct {
 	reconcileStopped   bool
 	inDynamicReconcile atomic.Bool
 
-	bindingMu      sync.RWMutex
-	activeBindings map[int64]model.PortBinding
+	bindingMu        sync.RWMutex
+	activeBindings   map[int64]model.PortBinding
+	warnMu           sync.Mutex
+	prevCoreWarnings map[string]struct{}
 
 	selectMu             sync.Mutex
 	suppressGroupTrigger atomic.Bool
@@ -510,7 +512,7 @@ func (d *Daemon) onProbeStateChanged() {
 		if !p.Enabled || !strings.EqualFold(strings.TrimSpace(p.SyncMode), "dynamic") {
 			continue
 		}
-		if p.AliveOnly || p.MaxLatencyMS > 0 || p.DedupExitIP {
+		if p.AliveOnly || p.MaxLatencyMS > 0 || p.DedupExitIP || p.MaxCount > 0 {
 			d.ScheduleReconcile()
 			return
 		}

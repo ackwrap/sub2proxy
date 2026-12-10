@@ -37,7 +37,7 @@ if [[ -z "${VERSION:-}" ]]; then
   if git -C "${REPO_ROOT}" describe --tags --always --dirty >/dev/null 2>&1; then
     VERSION="$(git -C "${REPO_ROOT}" describe --tags --always --dirty)"
   else
-    VERSION="0.1.0"
+    VERSION="1.0.1"
   fi
 fi
 
