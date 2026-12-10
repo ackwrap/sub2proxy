@@ -12,6 +12,7 @@ import (
 
 	"sub2proxy/internal/control"
 	"sub2proxy/internal/model"
+	"sub2proxy/internal/paths"
 	"sub2proxy/internal/tui/components"
 )
 
@@ -81,6 +82,7 @@ type AppModel struct {
 	logs          []model.LogEntry
 	conns         []model.ConnectionInfo
 	settings      model.Settings
+	updateStatus  model.UpdateStatus
 	exportTargets []model.ExportTarget
 
 	// Per-view state
@@ -177,6 +179,7 @@ func (m *AppModel) Init() tea.Cmd {
 		m.loadPoolsCmd(),
 		m.loadBindingsCmd(),
 		m.loadSettingsCmd(),
+		m.updateCmd(model.UpdateRequest{Action: "status"}),
 		m.loadExportTargetsCmd(),
 		m.loadLogsCmd(),
 		m.loadConnsCmd(),
@@ -215,7 +218,22 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.wsConnected = false
 		m.wsEvents = nil
 		m.wsErrs = nil
+		if m.opts.DataDir != "" && !m.quitting {
+			m.client = nil
+			return m, m.reconnectDaemonCmd()
+		}
 		return m, nil
+
+	case daemonReconnectedMsg:
+		if m.quitting {
+			return m, nil
+		}
+		if msg.client == nil {
+			return m, m.reconnectDaemonCmd()
+		}
+		m.client = msg.client
+		m.opts.Runtime = msg.runtime
+		return m, m.Init()
 
 	// --- Data load responses ---
 	case statusLoadedMsg:
@@ -223,6 +241,9 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.status = msg.status
 		}
 		return m, nil
+
+	case updateResultMsg:
+		return m, m.handleUpdateResult(msg)
 
 	case subsLoadedMsg:
 		if msg.err == nil {
@@ -1007,6 +1028,8 @@ func (m *AppModel) waitForEventCmd() tea.Cmd {
 func (m *AppModel) handleWSEvent(evt model.Event) tea.Cmd {
 	dataMap := eventDataMap(evt.Data)
 	switch evt.Type {
+	case "update.state":
+		return m.updateCmd(model.UpdateRequest{Action: "status"})
 	case "traffic.tick":
 		if v, ok := asInt64(dataMap["upload_rate"]); ok {
 			m.status.UploadRate = v
@@ -1530,6 +1553,8 @@ func (m *AppModel) handleConfirmAccepted(cm *components.ConfirmModal) (tea.Model
 		if s, ok := cm.Payload.(model.Settings); ok {
 			return m, m.saveSettingsCmd(s, true)
 		}
+	case "update.install":
+		return m, m.updateCmd(model.UpdateRequest{Action: model.UpdateInstall})
 	case "daemon.stop":
 		if m.client != nil {
 			client := m.client
@@ -1560,6 +1585,8 @@ func (m *AppModel) handleFormPreview(fm *components.FormModal) (tea.Model, tea.C
 
 func (m *AppModel) handleFormSubmit(fm *components.FormModal) (tea.Model, tea.Cmd) {
 	switch fm.ID {
+	case "update.mode":
+		return m, m.updateCmd(model.UpdateRequest{Action: "mode", Mode: fm.String("mode")})
 	case "sub.add", "sub.edit":
 		return m, m.submitSubFormCmd(fm)
 	case "sub.import":
@@ -1598,6 +1625,23 @@ func (m *AppModel) handleFormSubmit(fm *components.FormModal) (tea.Model, tea.Cm
 		return m, m.submitBackupDBCmd(fm)
 	}
 	return m, nil
+}
+
+type daemonReconnectedMsg struct {
+	client  *control.Client
+	runtime *model.RuntimeInfo
+}
+
+func (m *AppModel) reconnectDaemonCmd() tea.Cmd {
+	ctx, dir := m.ctx, m.opts.DataDir
+	return tea.Tick(time.Second, func(time.Time) tea.Msg {
+		if ctx.Err() != nil {
+			return nil
+		}
+		p := &paths.Paths{DataDir: dir}
+		client, runtime, _ := control.DiscoverClient(p)
+		return daemonReconnectedMsg{client: client, runtime: runtime}
+	})
 }
 
 // --- Async data loaders ---

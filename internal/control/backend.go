@@ -141,6 +141,7 @@ func classifyError(err error) (int, string, string) {
 type Backend interface {
 	// System / Daemon
 	Status() (model.DaemonStatus, error)
+	RunUpdate(ctx context.Context, req model.UpdateRequest) (model.UpdateStatus, error)
 	Reload() error
 	StopDaemon() error
 	GetSettings() (model.Settings, error)

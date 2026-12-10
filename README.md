@@ -201,6 +201,12 @@ sub2proxy daemon status                 # show core, ports, rates, feed status
 sub2proxy daemon restart                # restart the background process (after updating the exe)
 sub2proxy daemon stop                   # gracefully stop the background process
 
+# Application updates (through the running daemon)
+sub2proxy update status                 # show the update policy and last check
+sub2proxy update check                  # check for a newer stable release now
+sub2proxy update install                # install the latest stable release
+sub2proxy update mode check             # off = disabled, check = check only, install = auto-install
+
 # Subscription management
 sub2proxy sub list
 sub2proxy sub add --name main --url "https://example.com/sub" --ua clash-meta/2.4.0
@@ -243,6 +249,12 @@ sub2proxy logs -f --level warn          # stream logs in real time
 ---
 
 ## 5. Data Files, Logs and Troubleshooting
+
+### Application updates
+
+The daemon checks [GitHub Releases](https://github.com/ackwrap/sub2proxy/releases) at startup and every 12 hours. The default policy only checks for stable releases. Change the policy in `[5] Settings → Software Updates`, press `u` to check now, or press `U` to confirm installation.
+
+The updater verifies the official SHA-256 checksum and backs up SQLite and the previous executable. The built-in background daemon restarts after installation and attempts to restore the previous version if the replacement fails to start. Foreground, externally supervised, and `--standalone` processes run the new executable on their next normal restart. The installation directory must be writable; a restart briefly interrupts proxy connections.
 
 ### 1. File locations
 | File | Default location | Purpose |

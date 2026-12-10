@@ -171,6 +171,8 @@ func (s *Server) buildHandler() http.Handler {
 
 	// System / Daemon
 	mux.HandleFunc("GET /api/v1/status", s.handleStatus)
+	mux.HandleFunc("GET /api/v1/update", s.handleUpdate)
+	mux.HandleFunc("POST /api/v1/update", s.handleUpdate)
 	mux.HandleFunc("POST /api/v1/reload", s.handleReload)
 	mux.HandleFunc("POST /api/v1/stop", s.handleStopDaemon)
 	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
@@ -351,6 +353,22 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	status, err := s.backend.Status()
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
+	req := model.UpdateRequest{Action: "status"}
+	if r.Method == http.MethodPost {
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, err)
+			return
+		}
+	}
+	status, err := s.backend.RunUpdate(r.Context(), req)
 	if err != nil {
 		writeError(w, err)
 		return

@@ -26,6 +26,7 @@ import (
 	"sub2proxy/internal/probe"
 	"sub2proxy/internal/store"
 	"sub2proxy/internal/sub"
+	"sub2proxy/internal/update"
 )
 
 // Version is the default daemon version reported in RuntimeInfo and DaemonStatus.
@@ -39,9 +40,13 @@ var (
 
 // Options configures a Daemon instance.
 type Options struct {
-	DataDir     string
-	ControlAddr string
-	Version     string
+	DataDir       string
+	ControlAddr   string
+	Version       string
+	EnableUpdates bool
+
+	background       bool
+	deferUpdateCheck bool
 }
 
 // Daemon orchestrates all sub2proxy subsystems (SQLite store, embedded/external sing-box core,
@@ -96,6 +101,17 @@ type Daemon struct {
 	activeConns  atomic.Int64
 	trafficWake  chan struct{}
 
+	ready            atomic.Bool
+	updateMu         sync.Mutex
+	updateStateMu    sync.RWMutex
+	updateState      model.UpdateStatus
+	updateClient     *update.Client
+	updateTarget     string
+	updateOriginal   os.FileInfo
+	updateWake       chan struct{}
+	updateRestart    chan *installedUpdate
+	deferUpdateCheck bool
+
 	bgWG            sync.WaitGroup
 	stopOnce        sync.Once
 	stopTriggerOnce sync.Once
@@ -122,14 +138,27 @@ func New(opts Options) (*Daemon, error) {
 		ctrlAddr = "127.0.0.1:0"
 	}
 
-	return &Daemon{
+	d := &Daemon{
 		paths:            p,
 		controlAddr:      ctrlAddr,
 		version:          ver,
 		trafficWake:      make(chan struct{}, 1),
 		regionalLaunches: make(chan struct{}, 1),
 		doneCh:           make(chan struct{}),
-	}, nil
+		updateClient:     update.NewClient(),
+		deferUpdateCheck: opts.deferUpdateCheck,
+	}
+	if opts.EnableUpdates {
+		d.updateWake = make(chan struct{}, 1)
+		if exe, err := os.Executable(); err == nil {
+			d.updateTarget, _ = filepath.EvalSymlinks(exe)
+			d.updateOriginal, _ = os.Stat(d.updateTarget)
+		}
+	}
+	if opts.background {
+		d.updateRestart = make(chan *installedUpdate, 1)
+	}
+	return d, nil
 }
 
 // Start acquires the data directory lock, opens the store, starts all services and the
@@ -306,6 +335,8 @@ func (d *Daemon) Start(ctx context.Context) error {
 	}
 
 	d.logf("app", "info", "daemon", "daemon started (pid=%d, control=%s, data=%s)", info.PID, info.ControlAddr, info.DataDir)
+	d.ready.Store(true)
+	d.startUpdateChecks(lifeCtx)
 	return nil
 }
 
@@ -656,6 +687,7 @@ func (d *Daemon) Status() (model.DaemonStatus, error) {
 	}
 
 	return model.DaemonStatus{
+		Ready:             d.ready.Load(),
 		PID:               os.Getpid(),
 		Version:           d.version,
 		DataDir:           d.paths.DataDir,

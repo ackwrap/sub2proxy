@@ -162,6 +162,10 @@ func (m *mockBackend) Reload() error {
 	return nil
 }
 
+func (m *mockBackend) RunUpdate(_ context.Context, req model.UpdateRequest) (model.UpdateStatus, error) {
+	return model.UpdateStatus{Mode: req.Mode}, nil
+}
+
 func (m *mockBackend) StopDaemon() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

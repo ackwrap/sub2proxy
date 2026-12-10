@@ -201,6 +201,12 @@ sub2proxy daemon status                 # 查看核心、端口、速率、Feed 
 sub2proxy daemon restart                # 重启后台进程（更新 exe 后执行）
 sub2proxy daemon stop                   # 优雅停止后台进程
 
+# 程序版本更新（通过正在运行的守护进程）
+sub2proxy update status                 # 查看更新策略和上次检查结果
+sub2proxy update check                  # 立即检查最新稳定版
+sub2proxy update install                # 安装最新稳定版
+sub2proxy update mode check             # off = 关闭，check = 仅检查，install = 自动安装
+
 # 订阅管理
 sub2proxy sub list
 sub2proxy sub add --name main --url "https://example.com/sub" --ua clash-meta/2.4.0
@@ -243,6 +249,12 @@ sub2proxy logs -f --level warn          # 实时流式跟踪日志
 ---
 
 ## 五、数据文件、日志与排查指南
+
+### 程序自动更新
+
+守护进程启动时、运行期间每 12 小时检查一次 [GitHub Release](https://github.com/ackwrap/sub2proxy/releases)。默认只检查稳定版。在 `[5] 设置 → 程序更新` 可修改策略，`u` 立即检查、`U` 确认安装。
+
+安装时会核对官方 SHA-256、备份 SQLite 和旧程序，并保留已有订阅及端口配置。由 `daemon start --background` 或 TUI 启动的后台守护进程会自动重启，新版启动失败时尝试恢复旧版。前台、由外部服务管理的进程和 `--standalone` 会在下次正常重启时使用新版。安装目录需要可写，后台重启会短暂中断现有代理连接。
 
 ### 1. 文件位置一览
 | 文件 | 默认位置 | 用途 |

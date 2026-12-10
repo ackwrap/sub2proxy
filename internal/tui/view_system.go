@@ -36,6 +36,7 @@ func (m *AppModel) settingsRows() []settingRow {
 			value: m.languageDisplayValue(),
 			hint:  m.tr("en / zh — Enter or Space to toggle", "en / zh — 按 Enter 或 Space 立即切换"),
 		},
+		m.updateSettingRow(),
 		{key: "engine_mode", label: m.tr("Engine Mode", "核心模式"), value: nonEmpty(s.EngineMode, "embedded"), hint: m.tr("embedded / external", "embedded (内置) / external (外部)")},
 		{key: "external_singbox_bin", label: m.tr("External sing-box Bin", "外部 sing-box 路径"), value: nonEmpty(s.ExternalSingboxBin, m.tr("(unused)", "(未使用)")), hint: m.tr("Path for external mode", "仅 external 模式使用")},
 		{key: "log_level", label: m.tr("Log Level", "日志级别"), value: nonEmpty(s.LogLevel, "info"), hint: "debug / info / warn / error"},
@@ -225,6 +226,16 @@ func (m *AppModel) handleSettingsSubViewKey(msg tea.KeyMsg) (tea.Model, tea.Cmd)
 		}
 	case "e":
 		m.openSettingsFormModal()
+	case "u":
+		return m, m.updateCmd(model.UpdateRequest{Action: model.UpdateCheck})
+	case "U":
+		m.confirmModal = m.newConfirmModal(
+			"update.install",
+			m.tr("Install the latest stable sub2proxy?", "安装最新稳定版 sub2proxy？"),
+			m.tr("The background daemon may restart and briefly interrupt existing proxy connections.", "后台守护进程可能重启，现有代理连接会短暂中断。"),
+			true,
+			nil,
+		)
 	case "enter", " ":
 		if m.settingsFocusPane == 0 {
 			if m.settingCursor >= 0 && m.settingCursor < len(rows) {
@@ -397,7 +408,7 @@ func (m *AppModel) renderSettingsSubView(w, h int) string {
 
 	// --- Top: Settings ---
 	sFocused := m.settingsFocusPane == 0
-	sTitle := m.tr(" Global Settings ([e] Full Editor  [Enter/Space] Quick Edit) ", " 全局设置 ([e] 完整表单  [Enter/Space] 快捷修改/切换) ")
+	sTitle := m.tr(" Settings [e] Edit  [Enter] Quick Edit  [u] Check Update  [U] Install ", " 设置 [e] 完整表单  [Enter] 快捷修改  [u] 检查更新  [U] 安装 ")
 	if sFocused {
 		sTitle = styleCyan.Render("▸" + sTitle + m.tr("[FOCUSED]", "[当前焦点]"))
 	} else {
@@ -542,6 +553,9 @@ func (m *AppModel) quickEditSetting(key string) (tea.Model, tea.Cmd) {
 	switch key {
 	case "language":
 		return m, m.toggleLanguageCmd()
+	case "update_mode":
+		m.openUpdateModeModal()
+		return m, nil
 	case "feed_api_enabled":
 		s.FeedAPIEnabled = !s.FeedAPIEnabled
 		return m, m.saveSettingsCmd(s, false)

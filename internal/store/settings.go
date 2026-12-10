@@ -1,11 +1,43 @@
 package store
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 
 	"sub2proxy/internal/model"
 )
+
+// UpdateMode is stored separately from full settings writes, so an older or
+// concurrently open settings screen cannot overwrite the update policy.
+func (s *Store) UpdateMode() (string, error) {
+	var mode string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key = 'update_mode'`).Scan(&mode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.UpdateCheck, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("store: load update mode: %w", err)
+	}
+	switch mode {
+	case model.UpdateCheck, model.UpdateInstall:
+		return mode, nil
+	default:
+		return model.UpdateOff, nil
+	}
+}
+
+func (s *Store) SaveUpdateMode(mode string) error {
+	_, err := s.db.Exec(`
+		INSERT INTO settings (key, value, updated_at) VALUES ('update_mode', ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+	`, mode, nowUnix())
+	if err != nil {
+		return fmt.Errorf("store: save update mode: %w", err)
+	}
+	return nil
+}
 
 // GetSettings loads persisted key/value settings merged over model.DefaultSettings().
 func (s *Store) GetSettings() (model.Settings, error) {

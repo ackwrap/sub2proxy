@@ -200,6 +200,22 @@ func (c *Client) Status() (model.DaemonStatus, error) {
 	return out, err
 }
 
+func (c *Client) StatusContext(ctx context.Context) (model.DaemonStatus, error) {
+	var out model.DaemonStatus
+	err := c.doWithClient(ctx, c.rawClient, http.MethodGet, "/api/v1/status", nil, &out)
+	return out, err
+}
+
+func (c *Client) RunUpdate(ctx context.Context, req model.UpdateRequest) (model.UpdateStatus, error) {
+	var out model.UpdateStatus
+	if req.Action == "status" {
+		err := c.doWithClient(ctx, c.httpClient, http.MethodGet, "/api/v1/update", nil, &out)
+		return out, err
+	}
+	err := c.doWithClient(ctx, c.syncClient, http.MethodPost, "/api/v1/update", req, &out)
+	return out, err
+}
+
 func (c *Client) Reload() error {
 	return c.do(http.MethodPost, "/api/v1/reload", nil, nil)
 }

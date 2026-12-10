@@ -269,35 +269,35 @@ type ProxyPoolRequest struct {
 
 // PortBinding is a concrete persisted local proxy listener port.
 type PortBinding struct {
-	ID               int64  `json:"id"`
-	PoolID           int64  `json:"pool_id"`
-	PoolName         string `json:"pool_name,omitempty"`
-	PoolKind         string `json:"pool_kind,omitempty"`
-	Port             int    `json:"port"`
-	Protocol         string `json:"protocol"` // mixed, socks, http
-	SlotProtocol     string `json:"-"`
-	Listen           string `json:"listen"`
-	TargetType       string `json:"target_type"` // node, group
-	TargetRef        string `json:"target_ref"`  // node UID or group ID string
-	TargetName       string `json:"target_name,omitempty"`
-	GroupName        string `json:"group_name,omitempty"`
-	SubscriptionName string `json:"subscription_name,omitempty"`
-	NodeType         string `json:"node_type,omitempty"`
-	NodeLatencyMS    int    `json:"node_latency_ms,omitempty"`
-	NodeStatus       string `json:"node_status,omitempty"`
-	ExitIP           string `json:"exit_ip,omitempty"`
-	ExitCountry      string `json:"exit_country,omitempty"`
-	ExitASN          string `json:"exit_asn,omitempty"`
-	Username         string `json:"username"`
-	Password         string `json:"password"`
+	ID                  int64  `json:"id"`
+	PoolID              int64  `json:"pool_id"`
+	PoolName            string `json:"pool_name,omitempty"`
+	PoolKind            string `json:"pool_kind,omitempty"`
+	Port                int    `json:"port"`
+	Protocol            string `json:"protocol"` // mixed, socks, http
+	SlotProtocol        string `json:"-"`
+	Listen              string `json:"listen"`
+	TargetType          string `json:"target_type"` // node, group
+	TargetRef           string `json:"target_ref"`  // node UID or group ID string
+	TargetName          string `json:"target_name,omitempty"`
+	GroupName           string `json:"group_name,omitempty"`
+	SubscriptionName    string `json:"subscription_name,omitempty"`
+	NodeType            string `json:"node_type,omitempty"`
+	NodeLatencyMS       int    `json:"node_latency_ms,omitempty"`
+	NodeStatus          string `json:"node_status,omitempty"`
+	ExitIP              string `json:"exit_ip,omitempty"`
+	ExitCountry         string `json:"exit_country,omitempty"`
+	ExitASN             string `json:"exit_asn,omitempty"`
+	Username            string `json:"username"`
+	Password            string `json:"password"`
 	VerifyStatus        string `json:"verify_status"` // unknown, ok, error
 	VerifyLatencyMS     int    `json:"verify_latency_ms"`
 	LastVerifiedAt      int64  `json:"last_verified_at"`
 	ConsecutiveFailures int    `json:"consecutive_failures,omitempty"`
 	AutoDisabled        bool   `json:"auto_disabled,omitempty"`
 	Enabled             bool   `json:"enabled"`
-	CreatedAt        int64  `json:"created_at"`
-	UpdatedAt        int64  `json:"updated_at"`
+	CreatedAt           int64  `json:"created_at"`
+	UpdatedAt           int64  `json:"updated_at"`
 }
 
 type PortBindingUpdateRequest struct {
@@ -525,6 +525,7 @@ type RuntimeInfo struct {
 
 // DaemonStatus summarizes the live daemon, core, ports, traffic, and export state.
 type DaemonStatus struct {
+	Ready             bool   `json:"ready"`
 	PID               int    `json:"pid"`
 	Version           string `json:"version"`
 	DataDir           string `json:"data_dir"`

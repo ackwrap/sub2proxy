@@ -97,6 +97,7 @@ func newRootCmd() *cobra.Command {
 		newReloadCmd(app),
 		newLogsCmd(app),
 		newQuickCmd(app),
+		newUpdateCmd(app),
 		newVersionCmd(app),
 	)
 
@@ -127,9 +128,10 @@ func (a *cliContext) runTUI(cmd *cobra.Command) error {
 
 	if a.standalone {
 		d, err := daemon.New(daemon.Options{
-			DataDir:     p.DataDir,
-			ControlAddr: "127.0.0.1:0",
-			Version:     version,
+			DataDir:       p.DataDir,
+			ControlAddr:   "127.0.0.1:0",
+			Version:       version,
+			EnableUpdates: true,
 		})
 		if err != nil {
 			return err
